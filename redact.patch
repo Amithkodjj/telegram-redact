@@ -1,0 +1,3900 @@
+diff --git a/submodules/ChatPresentationInterfaceState/Sources/ChatPanelInterfaceInteraction.swift b/submodules/ChatPresentationInterfaceState/Sources/ChatPanelInterfaceInteraction.swift
+index 4e16383a..8fd8811f 100644
+--- a/submodules/ChatPresentationInterfaceState/Sources/ChatPanelInterfaceInteraction.swift
++++ b/submodules/ChatPresentationInterfaceState/Sources/ChatPanelInterfaceInteraction.swift
+@@ -202,6 +202,8 @@ public final class ChatPanelInterfaceInteraction {
+     public let requestLayout: (ContainedViewLayoutTransition) -> Void
+     public let chatController: () -> ViewController?
+     public let statuses: ChatPanelInterfaceInteractionStatuses?
++    /// Redact: share the selected messages as an image with names changed and details hidden.
++    public var redactSelectedMessages: (() -> Void)?
+         
+     public init(
+         setupReplyMessage: @escaping (EngineMessage.Id?, EngineMessageReplyInnerSubject?, @escaping (ContainedViewLayoutTransition, @escaping () -> Void) -> Void) -> Void,
+diff --git a/submodules/TelegramCore/Sources/RedactDemo.swift b/submodules/TelegramCore/Sources/RedactDemo.swift
+new file mode 100644
+index 00000000..c1ca8822
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/RedactDemo.swift
+@@ -0,0 +1,172 @@
++import Foundation
++import Postbox
++import SwiftSignalKit
++
++/// Demo mode for trying Redact without a Telegram account: a local account and a
++/// fictional group chat, stored only on the device. It turns on when the build has
++/// no API id (a build without one cannot log in anyway), or with the launch
++/// argument `-RedactDemo YES`. Nothing is ever sent to Telegram's servers.
++public enum RedactDemo {
++    public static let accountPeerId = PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(910000001))
++    public static let groupPeerId = PeerId(namespace: Namespaces.Peer.CloudGroup, id: PeerId.Id._internalFromInt64Value(910000100))
++
++    public static func isEnabled(apiId: Int32) -> Bool {
++        return apiId == 0 || UserDefaults.standard.bool(forKey: "RedactDemo")
++    }
++
++    private struct Member {
++        let id: Int64
++        let first: String
++        let last: String
++    }
++
++    private static let members: [Member] = [
++        Member(id: 910000002, first: "Maria", last: "Santos"),
++        Member(id: 910000003, first: "Dmitri", last: "Volkov"),
++        Member(id: 910000004, first: "Leo", last: "Chen"),
++        Member(id: 910000005, first: "Sofia", last: "Rossi")
++    ]
++
++    /// (author: member index or nil for the demo account, minutes before now, text)
++    private static let script: [(Int?, Int32, String)] = [
++        (0, 52, "Booked it! Check-in Friday after 3pm 🎉"),
++        (0, 52, "Here's the place: https://stays.example.com/rooms/48213"),
++        (1, 49, "Nice. Host's number is +351 912 345 678 if anyone lands late"),
++        (nil, 48, "I land at 23:40, I'll text him. Maria, can you send me the door code?"),
++        (0, 47, "It's 4471. Key box is left of the blue door, Rua das Flores 28"),
++        (2, 45, "Sending my share now. Receipt to leo.chen@example.com please"),
++        (3, 43, "@leo_chen you still owe me for the Porto tickets 😅"),
++        (2, 42, "Ha, fine. Transfer ref PT-58213, should land tomorrow"),
++        (nil, 40, "Dmitri, are you bringing the speaker?"),
++        (1, 39, "Obviously")
++    ]
++
++    private static func user(_ id: PeerId, first: String, last: String?) -> TelegramUser {
++        return TelegramUser(
++            id: id,
++            accessHash: nil,
++            firstName: first,
++            lastName: last,
++            username: nil,
++            phone: nil,
++            photo: [],
++            botInfo: nil,
++            restrictionInfo: nil,
++            flags: [],
++            emojiStatus: nil,
++            usernames: [],
++            storiesHidden: nil,
++            nameColor: nil,
++            backgroundEmojiId: nil,
++            profileColor: nil,
++            profileBackgroundEmojiId: nil,
++            subscriberCount: nil,
++            verificationIconFileId: nil
++        )
++    }
++
++    private static func memberPeerId(_ member: Member) -> PeerId {
++        return PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(member.id))
++    }
++
++    /// Marks the unauthorized account as logged in as the local demo user.
++    public static func authorizeLocalAccount(accountManager: AccountManager<TelegramAccountManagerTypes>, account: UnauthorizedAccount) -> Signal<Never, NoError> {
++        let accountPeer = self.user(self.accountPeerId, first: "Alex", last: "Morgan")
++        return account.postbox.transaction { transaction -> Void in
++            transaction.updatePeersInternal([accountPeer], update: { _, updated in
++                return updated
++            })
++            initializedAppSettingsAfterLogin(transaction: transaction, appVersion: account.networkArguments.appVersion, syncContacts: false)
++            transaction.setState(AuthorizedAccountState(
++                isTestingEnvironment: account.testingEnvironment,
++                masterDatacenterId: account.masterDatacenterId,
++                peerId: self.accountPeerId,
++                state: nil,
++                invalidatedChannels: []
++            ))
++        }
++        |> mapToSignal { _ -> Signal<Void, NoError> in
++            return accountManager.transaction { transaction -> Void in
++                switchToAuthorizedAccount(transaction: transaction, account: account, isSupportUser: false)
++            }
++        }
++        |> ignoreValues
++    }
++
++    /// Seeds the fictional "Lisbon trip" group. Safe to call on every launch.
++    public static func seed(postbox: Postbox) -> Signal<Void, NoError> {
++        return postbox.transaction { transaction -> Void in
++            let now = Int32(Date().timeIntervalSince1970)
++            let accountPeer = self.user(self.accountPeerId, first: "Alex", last: "Morgan")
++            let memberPeers = self.members.map { self.user(self.memberPeerId($0), first: $0.first, last: $0.last) }
++            let group = TelegramGroup(
++                id: self.groupPeerId,
++                title: "Lisbon trip",
++                photo: [],
++                participantCount: self.members.count + 1,
++                role: .member,
++                membership: .Member,
++                flags: [],
++                defaultBannedRights: nil,
++                migrationReference: nil,
++                creationDate: now - 86400 * 7,
++                version: 1
++            )
++            transaction.updatePeersInternal([accountPeer, group] + memberPeers, update: { _, updated in
++                return updated
++            })
++
++            for hole in transaction.allChatListHoles(groupId: .root) {
++                transaction.replaceChatListHole(groupId: .root, index: hole.index, hole: nil)
++            }
++
++            var messages: [StoreMessage] = []
++            for (index, line) in self.script.enumerated() {
++                let messageId = MessageId(peerId: self.groupPeerId, namespace: Namespaces.Message.Cloud, id: Int32(index + 1))
++                if transaction.messageExists(id: messageId) {
++                    continue
++                }
++                let authorId = line.0.map { self.memberPeerId(self.members[$0]) } ?? self.accountPeerId
++                messages.append(StoreMessage(
++                    id: messageId,
++                    customStableId: nil,
++                    globallyUniqueId: nil,
++                    groupingKey: nil,
++                    threadId: nil,
++                    timestamp: now - line.1 * 60,
++                    flags: line.0 == nil ? [] : [.Incoming],
++                    tags: [],
++                    globalTags: [],
++                    localTags: [],
++                    forwardInfo: nil,
++                    authorId: authorId,
++                    text: line.2,
++                    attributes: [],
++                    media: []
++                ))
++            }
++            if !messages.isEmpty {
++                let _ = transaction.addMessages(messages, location: .UpperHistoryBlock)
++            }
++            transaction.removeHole(peerId: self.groupPeerId, threadId: nil, namespace: Namespaces.Message.Cloud, space: .everywhere, range: 1 ... (Int32.max - 1))
++            let top = Int32(self.script.count)
++            transaction.resetIncomingReadStates([self.groupPeerId: [Namespaces.Message.Cloud: .idBased(maxIncomingReadId: top, maxOutgoingReadId: top, maxKnownId: top, count: 0, markedUnread: false)]])
++            transaction.updatePeerChatListInclusion(self.groupPeerId, inclusion: .ifHasMessagesOrOneOf(groupId: .root, pinningIndex: nil, minTimestamp: nil))
++        }
++    }
++}
++
++/// Redact: turns the finished image into a local photo that Telegram's share sheet can send,
++/// save or share outside. The data stays in the account's local media cache until it is sent.
++public func redactLocalImage(account: Account, jpegData: Data, pixelWidth: Int32, pixelHeight: Int32) -> TelegramMediaImage {
++    let resource = LocalFileMediaResource(fileId: Int64.random(in: Int64.min ... Int64.max), size: Int64(jpegData.count))
++    account.postbox.mediaBox.storeResourceData(resource.id, data: jpegData, synchronous: true)
++    return TelegramMediaImage(
++        imageId: MediaId(namespace: Namespaces.Media.LocalImage, id: Int64.random(in: Int64.min ... Int64.max)),
++        representations: [TelegramMediaImageRepresentation(dimensions: PixelDimensions(width: pixelWidth, height: pixelHeight), resource: resource, progressiveSizes: [], immediateThumbnailData: nil, hasVideo: false, isPersonal: false)],
++        immediateThumbnailData: nil,
++        reference: nil,
++        partialReference: nil,
++        flags: []
++    )
++}
+diff --git a/submodules/TelegramUI/BUILD b/submodules/TelegramUI/BUILD
+index 116004c3..b4918e27 100644
+--- a/submodules/TelegramUI/BUILD
++++ b/submodules/TelegramUI/BUILD
+@@ -447,6 +447,7 @@ swift_library(
+         "//submodules/TelegramUI/Components/DustEffect",
+         "//submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen",
+         "//submodules/TelegramUI/Components/Chat/ChatMessageSelectionInputPanelNode",
++        "//submodules/TelegramUI/Components/Redact",
+         "//submodules/TelegramUI/Components/Chat/ChatQrCodeScreen",
+         "//submodules/TelegramUI/Components/QrStudioScreen",
+         "//submodules/UIKitRuntimeUtils",
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageSelectionInputPanelNode/Sources/ChatMessageSelectionInputPanelNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageSelectionInputPanelNode/Sources/ChatMessageSelectionInputPanelNode.swift
+index a0baaec7..5ee853ad 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageSelectionInputPanelNode/Sources/ChatMessageSelectionInputPanelNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageSelectionInputPanelNode/Sources/ChatMessageSelectionInputPanelNode.swift
+@@ -107,6 +107,16 @@ private final class GlassButtonView: UIView {
+         }
+     }
+     
++    /// A glyph drawn in code, for icons that have no asset.
++    var iconImage: UIImage? {
++        didSet {
++            self.iconView.image = self.iconImage?.withRenderingMode(.alwaysTemplate)
++            if let params = self.params {
++                self.updateImpl(params: params, transition: .immediate)
++            }
++        }
++    }
++    
+     var icon: String? {
+         didSet {
+             if self.icon == oldValue {
+@@ -188,6 +198,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+     private let reportButton: GlassButtonView
+     private let forwardButton: GlassButtonView
+     private let shareButton: GlassButtonView
++    private let redactButton: GlassButtonView
+     private let tagButton: GlassButtonView
+     private let tagEditButton: GlassButtonView
+     
+@@ -236,6 +247,12 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+         self.shareButton.isAccessibilityElement = true
+         self.shareButton.accessibilityLabel = strings.VoiceOver_MessageContextShare
+         
++        self.redactButton = GlassButtonView()
++        self.redactButton.iconImage = redactSelectionIcon()
++        self.redactButton.isAccessibilityElement = true
++        self.redactButton.accessibilityLabel = "Share as Image"
++        self.redactButton.accessibilityHint = "Changes names and hides contact details before sharing"
++        
+         self.tagButton = GlassButtonView()
+         self.tagButton.icon = "Chat/Input/Accessory Panels/TagIcon"
+         self.tagButton.isAccessibilityElement = true
+@@ -254,6 +271,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+         self.view.addSubview(self.reportButton)
+         self.view.addSubview(self.forwardButton)
+         self.view.addSubview(self.shareButton)
++        self.view.addSubview(self.redactButton)
+         self.view.addSubview(self.tagButton)
+         self.view.addSubview(self.tagEditButton)
+         
+@@ -261,11 +279,13 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+         
+         self.forwardButton.isImplicitlyDisabled = true
+         self.shareButton.isImplicitlyDisabled = true
++        self.redactButton.isImplicitlyDisabled = true
+         
+         self.deleteButton.button.addTarget(self, action: #selector(self.deleteButtonPressed), for: .touchUpInside)
+         self.reportButton.button.addTarget(self, action: #selector(self.reportButtonPressed), for: .touchUpInside)
+         self.forwardButton.button.addTarget(self, action: #selector(self.forwardButtonPressed), for: .touchUpInside)
+         self.shareButton.button.addTarget(self, action: #selector(self.shareButtonPressed), for: .touchUpInside)
++        self.redactButton.button.addTarget(self, action: #selector(self.redactButtonPressed), for: .touchUpInside)
+         self.tagButton.button.addTarget(self, action: #selector(self.tagButtonPressed), for: .touchUpInside)
+         self.tagEditButton.button.addTarget(self, action: #selector(self.tagButtonPressed), for: .touchUpInside)
+     }
+@@ -321,6 +341,18 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+         }
+     }
+     
++    @objc private func redactButtonPressed() {
++        if let _ = self.presentationInterfaceState?.renderedPeer?.peer as? TelegramSecretChat {
++            return
++        }
++        // Chats that restrict saving content stay protected: no image of them is made.
++        if let actions = self.actions, actions.isCopyProtected {
++            self.interfaceInteraction?.displayCopyProtectionTip(self.redactButton, true)
++        } else if !self.redactButton.isImplicitlyDisabled {
++            self.interfaceInteraction?.redactSelectedMessages?()
++        }
++    }
++    
+     @objc private func shareButtonPressed() {
+         if let _ = self.presentationInterfaceState?.renderedPeer?.peer as? TelegramSecretChat {
+             return
+@@ -478,6 +510,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+                 self.deleteButton.isEnabled = !actions.disableDelete
+             }
+             self.shareButton.isImplicitlyDisabled = actions.options.intersection(.forward).isEmpty || actions.options.intersection(.externalShare).isEmpty
++            self.redactButton.isImplicitlyDisabled = actions.options.intersection(.forward).isEmpty
+             self.reportButton.isEnabled = !actions.options.intersection([.report]).isEmpty
+             
+             if self.peerMedia {
+@@ -506,6 +539,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+             self.reportButton.isHidden = true
+             self.forwardButton.isImplicitlyDisabled = true
+             self.shareButton.isImplicitlyDisabled = true
++            self.redactButton.isImplicitlyDisabled = true
+             self.tagButton.isHidden = true
+             self.tagEditButton.isHidden = true
+             self.tagButton.isHidden = true
+@@ -538,12 +572,14 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+                 buttons = [
+                     self.deleteButton,
+                     tagButton,
++                    self.redactButton,
+                     self.shareButton,
+                     self.forwardButton
+                 ]
+             } else {
+                 buttons = [
+                     self.deleteButton,
++                    self.redactButton,
+                     self.shareButton,
+                     self.forwardButton
+                 ]
+@@ -554,6 +590,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+                     self.deleteButton,
+                     self.reportButton,
+                     tagButton,
++                    self.redactButton,
+                     self.shareButton,
+                     self.forwardButton
+                 ]
+@@ -561,6 +598,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+                 buttons = [
+                     self.deleteButton,
+                     self.reportButton,
++                    self.redactButton,
+                     self.shareButton,
+                     self.forwardButton
+                 ]
+@@ -571,6 +609,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+                     self.deleteButton,
+                     self.reportButton,
+                     tagButton,
++                    self.redactButton,
+                     self.shareButton,
+                     self.forwardButton
+                 ]
+@@ -578,6 +617,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+                 buttons = [
+                     self.deleteButton,
+                     self.reportButton,
++                    self.redactButton,
+                     self.shareButton,
+                     self.forwardButton
+                 ]
+@@ -623,3 +663,31 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
+         return defaultHeight(metrics: metrics)
+     }
+ }
++
++
++/// A message bubble whose last line has turned to dust: Redact's mark, drawn so no asset is needed.
++private func redactSelectionIcon() -> UIImage {
++    let size = CGSize(width: 28.0, height: 28.0)
++    return UIGraphicsImageRenderer(size: size).image { context in
++        let cg = context.cgContext
++        UIColor.black.setStroke()
++        UIColor.black.setFill()
++        let bubble = UIBezierPath(roundedRect: CGRect(x: 4.0, y: 5.5, width: 20.0, height: 15.0), cornerRadius: 5.5)
++        bubble.lineWidth = 1.7
++        bubble.stroke()
++        let tail = UIBezierPath()
++        tail.move(to: CGPoint(x: 8.0, y: 20.3))
++        tail.addLine(to: CGPoint(x: 6.2, y: 24.0))
++        tail.addLine(to: CGPoint(x: 12.0, y: 20.3))
++        tail.lineWidth = 1.7
++        tail.lineJoinStyle = .round
++        tail.lineCapStyle = .round
++        tail.stroke()
++        let line = UIBezierPath(roundedRect: CGRect(x: 8.0, y: 10.0, width: 12.0, height: 1.8), cornerRadius: 0.9)
++        line.fill()
++        for (index, x) in [8.6, 11.4, 14.2, 17.0, 19.6].enumerated() {
++            let radius: CGFloat = index % 2 == 0 ? 1.05 : 0.8
++            cg.fillEllipse(in: CGRect(x: x - radius, y: 15.6 - radius + (index % 2 == 0 ? 0.0 : 0.4), width: radius * 2.0, height: radius * 2.0))
++        }
++    }
++}
+diff --git a/submodules/TelegramUI/Components/Redact/BUILD b/submodules/TelegramUI/Components/Redact/BUILD
+new file mode 100644
+index 00000000..803d0153
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Redact/BUILD
+@@ -0,0 +1,19 @@
++load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
++
++swift_library(
++    name = "Redact",
++    module_name = "Redact",
++    srcs = glob([
++        "Sources/**/*.swift",
++    ]),
++    copts = [
++        "-warnings-as-errors",
++    ],
++    deps = [
++        "//submodules/AsyncDisplayKit",
++        "//submodules/Display",
++    ],
++    visibility = [
++        "//visibility:public",
++    ],
++)
+diff --git a/submodules/TelegramUI/Components/Redact/Sources/RedactModel.swift b/submodules/TelegramUI/Components/Redact/Sources/RedactModel.swift
+new file mode 100644
+index 00000000..ec4680d1
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Redact/Sources/RedactModel.swift
+@@ -0,0 +1,631 @@
++import Foundation
++
++/// The conversation chosen in the chat's selection mode, reduced to what the
++/// image needs. Built by the chat controller from real messages.
++public struct RedactPerson: Equatable {
++    public let id: String
++    public let name: String
++    public let isSelf: Bool
++
++    public init(id: String, name: String, isSelf: Bool) {
++        self.id = id
++        self.name = name
++        self.isSelf = isSelf
++    }
++}
++
++public enum RedactKind: Equatable {
++    case word
++    case space
++    case name
++    case media
++    case phone
++    case email
++    case link
++    case mention
++    case code
++    case number
++    case card
++
++    /// Hidden by the "Details" switch.
++    var isDetail: Bool {
++        switch self {
++        case .phone, .email, .link, .mention, .code, .number, .card:
++            return true
++        default:
++            return false
++        }
++    }
++}
++
++/// A Telegram message entity that marks a detail. Ranges are UTF-16, like NSString.
++public struct RedactEntity: Equatable {
++    public let kind: RedactKind
++    public let range: NSRange
++    public let personId: String?
++
++    public init(kind: RedactKind, range: NSRange, personId: String? = nil) {
++        self.kind = kind
++        self.range = range
++        self.personId = personId
++    }
++}
++
++public struct RedactMessage: Equatable {
++    /// A quoted message shown at the top of a reply, redacted like everything else.
++    public struct Reply: Equatable {
++        public let authorId: String
++        public let text: String
++
++        public init(authorId: String, text: String) {
++            self.authorId = authorId
++            self.text = text
++        }
++    }
++
++    public let id: String
++    public let authorId: String
++    public let date: Int32
++    public let text: String
++    public let entities: [RedactEntity]
++    /// What stands in for media, e.g. "Photo" or "Voice message · 0:12".
++    public let mediaLabel: String?
++    /// A service message ("Maria joined the group"): drawn as a centred pill, not a bubble.
++    public let isService: Bool
++    public let reply: Reply?
++    /// The original author of a forwarded message.
++    public let forwardedFromId: String?
++    /// Inline keyboard rows: button titles only.
++    public let buttons: [[String]]
++    public let isEdited: Bool
++    /// Stars paid to send this message.
++    public let paidStars: Int64?
++    /// Anyone else named on the message, such as who a saved message first came from.
++    public let otherPersonIds: [String]
++
++    public init(id: String, authorId: String, date: Int32, text: String, entities: [RedactEntity], mediaLabel: String?, isService: Bool = false, reply: Reply? = nil, forwardedFromId: String? = nil, buttons: [[String]] = [], isEdited: Bool = false, paidStars: Int64? = nil, otherPersonIds: [String] = []) {
++        self.id = id
++        self.authorId = authorId
++        self.date = date
++        self.text = text
++        self.entities = entities
++        self.mediaLabel = mediaLabel
++        self.isService = isService
++        self.reply = reply
++        self.forwardedFromId = forwardedFromId
++        self.buttons = buttons
++        self.isEdited = isEdited
++        self.paidStars = paidStars
++        self.otherPersonIds = otherPersonIds
++    }
++}
++
++public struct RedactConversation {
++    public let title: String?
++    public let people: [RedactPerson]
++    public let messages: [RedactMessage]
++
++    public init(title: String?, people: [RedactPerson], messages: [RedactMessage]) {
++        self.title = title
++        self.people = people
++        self.messages = messages
++    }
++
++    func person(_ id: String) -> RedactPerson? {
++        return self.people.first(where: { $0.id == id })
++    }
++}
++
++struct RedactToken {
++    let id: String
++    let kind: RedactKind
++    let text: String
++    let personId: String?
++}
++
++/// Splits text into words and recognises details. Telegram's own entities come
++/// first; a pattern pass catches what entities miss (codes, long numbers, names).
++public final class RedactTokenizer {
++    private let nameToPerson: [String: String]
++    private let pattern: NSRegularExpression?
++    private var cache: [String: [RedactToken]] = [:]
++
++    private static let groups: [(String, RedactKind)] = [
++        ("email", .email), ("link", .link), ("phone", .phone), ("card", .card),
++        ("mention", .mention), ("code", .code), ("number", .number), ("name", .name)
++    ]
++
++    init(conversation: RedactConversation) {
++        var nameToPerson: [String: String] = [:]
++        for person in conversation.people where !person.isSelf {
++            let full = person.name.trimmingCharacters(in: .whitespaces)
++            if full.contains(" ") {
++                nameToPerson[full.lowercased()] = person.id
++            }
++            for part in person.name.split(whereSeparator: { $0.isWhitespace }) {
++                let part = String(part)
++                if part.count >= 2, part.rangeOfCharacter(from: .letters) != nil {
++                    nameToPerson[part.lowercased()] = person.id
++                }
++            }
++        }
++        self.nameToPerson = nameToPerson
++
++        let names = nameToPerson.keys.sorted(by: { $0.count > $1.count }).map { NSRegularExpression.escapedPattern(for: $0).replacingOccurrences(of: " ", with: "\\s+") }.joined(separator: "|")
++        let linkEnd = "(?=[.,!?)]*(?:\\s|$))"
++        // At the same position the first alternative wins, so leo.chen@… is an e-mail, not the name "Leo".
++        let source = [
++            "(?<email>[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+)",
++            "(?<link>https?://\\S+?\(linkEnd)|www\\.\\S+?\(linkEnd)|\\bt\\.me/\\S+?\(linkEnd))",
++            "(?<phone>\\+?\\d[\\d ()-]{7,}\\d)",
++            "(?<card>\\b(?:\\d{4}[ -]?){3}\\d{4}\\b)",
++            "(?<mention>@[A-Za-z0-9_]{4,})",
++            "(?<code>\\b[A-Z]{2,4}-\\d{3,}\\b)",
++            "(?<number>\\b\\d{4,}\\b)",
++            names.isEmpty ? "(?<name>(?!))" : "(?<name>(?<![\\p{L}\\p{N}_])(?:\(names))(?![\\p{L}\\p{N}_]))"
++        ].joined(separator: "|")
++        self.pattern = try? NSRegularExpression(pattern: source, options: [.caseInsensitive])
++    }
++
++    /// Tokens for text that is not a message of its own, such as a reply's quoted snippet.
++    func tokens(forText text: String, id: String) -> [RedactToken] {
++        return self.tokens(for: RedactMessage(id: id, authorId: "", date: 0, text: text, entities: [], mediaLabel: nil))
++    }
++
++    func tokens(for message: RedactMessage) -> [RedactToken] {
++        if let cached = self.cache[message.id] {
++            return cached
++        }
++        var tokens: [RedactToken] = []
++        func push(_ kind: RedactKind, _ text: String, _ personId: String? = nil) {
++            tokens.append(RedactToken(id: "\(message.id):\(tokens.count)", kind: kind, text: text, personId: personId))
++        }
++        func pushPlain(_ text: String) {
++            var current = ""
++            var currentIsSpace: Bool?
++            for character in text {
++                let isSpace = character.isWhitespace
++                if let currentIsSpace, currentIsSpace != isSpace {
++                    push(currentIsSpace ? .space : .word, current)
++                    current = ""
++                }
++                current.append(character)
++                currentIsSpace = isSpace
++            }
++            if let currentIsSpace, !current.isEmpty {
++                push(currentIsSpace ? .space : .word, current)
++            }
++        }
++        let scan: (String) -> Void = { text in
++            let ns = text as NSString
++            guard let pattern = self.pattern else {
++                pushPlain(text)
++                return
++            }
++            var last = 0
++            for match in pattern.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
++                if match.range.location > last {
++                    pushPlain(ns.substring(with: NSRange(location: last, length: match.range.location - last)))
++                }
++                var kind: RedactKind = .word
++                for (name, groupKind) in RedactTokenizer.groups where match.range(withName: name).location != NSNotFound {
++                    kind = groupKind
++                    break
++                }
++                let value = ns.substring(with: match.range)
++                let key = value.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
++                push(kind, value, kind == .name ? self.nameToPerson[key] : nil)
++                last = match.range.location + match.range.length
++            }
++            if last < ns.length {
++                pushPlain(ns.substring(from: last))
++            }
++        }
++
++        if let mediaLabel = message.mediaLabel {
++            push(.media, mediaLabel)
++            if !message.text.isEmpty {
++                push(.space, " ")
++            }
++        }
++
++        let text = message.text as NSString
++        var cursor = 0
++        for entity in message.entities.sorted(by: { $0.range.location < $1.range.location }) {
++            guard entity.range.location >= cursor, entity.range.location + entity.range.length <= text.length else {
++                continue
++            }
++            scan(text.substring(with: NSRange(location: cursor, length: entity.range.location - cursor)))
++            let value = text.substring(with: entity.range)
++            let trimmed = value.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
++            push(entity.kind, trimmed, entity.kind == .name ? entity.personId : nil)
++            if trimmed.count < value.count {
++                push(.space, String(value.dropFirst(trimmed.count)))
++            }
++            cursor = entity.range.location + entity.range.length
++        }
++        scan(text.substring(from: cursor))
++
++        self.cache[message.id] = tokens
++        return tokens
++    }
++}
++
++/// Stand-in names: "Person 1", "Person 2"… in order of appearance. Plain and
++/// unmistakable, so nobody reads them as real names.
++enum RedactPseudonyms {
++    struct Identity {
++        let order: Int
++        let pseudonym: String
++    }
++
++    /// Included messages come first, so a left-out message never leaves a gap in the numbering.
++    static func assign(conversation: RedactConversation, orderedPersonIds: [String]) -> [String: Identity] {
++        var result: [String: Identity] = [:]
++        for id in orderedPersonIds where result[id] == nil {
++            guard let person = conversation.person(id), !person.isSelf else {
++                continue
++            }
++            let order = result.count
++            result[id] = Identity(order: order, pseudonym: "Person \(order + 1)")
++        }
++        return result
++    }
++}
++
++/// What is hidden in the image. The messages themselves are never touched.
++public final class RedactState {
++    struct Options: Equatable {
++        /// Kept for older saved settings; people are now hidden one by one.
++        var names = false
++        /// Put Telegram's spoiler over links, numbers, e-mails and usernames.
++        var details = false
++        var showTimes = true
++        var showPhotos = true
++    }
++
++    var options = Options()
++    private var overrides: [String: Bool] = [:]
++    private var kinds: [String: RedactKind] = [:]
++    private(set) var hidden = Set<String>()
++    /// While true, everything is shown as it really is ("Original").
++    var peek = false
++
++    func isCovered(_ token: RedactToken) -> Bool {
++        self.kinds[token.id] = token.kind
++        if self.peek || token.kind == .space {
++            return false
++        }
++        if let value = self.overrides[token.id] {
++            return value
++        }
++        return self.options.details && token.kind.isDetail
++    }
++
++    var namesChanged: Bool {
++        return self.options.names && !self.peek
++    }
++
++
++    func setCovered(_ ids: [String], _ covered: Bool) {
++        for id in ids where self.kinds[id] != .space {
++            self.overrides[id] = covered
++        }
++    }
++
++    func toggleDetails() {
++        self.options.details.toggle()
++        // The switch speaks for its whole kind, so earlier taps on those words are dropped.
++        for (id, _) in self.overrides where self.kinds[id]?.isDetail == true {
++            self.overrides.removeValue(forKey: id)
++        }
++    }
++
++    /// Everything an edit can change, so it can be undone.
++    struct Snapshot: Equatable {
++        /// Only what hides something; Show Time and Show Profile Photos are display settings, not edits.
++        var details: Bool
++        var overrides: [String: Bool]
++        var hidden: Set<String>
++    }
++
++    var snapshot: Snapshot {
++        return Snapshot(details: self.options.details, overrides: self.overrides, hidden: self.hidden)
++    }
++
++    func restore(_ snapshot: Snapshot) {
++        self.options.details = snapshot.details
++        self.overrides = snapshot.overrides
++        self.hidden = snapshot.hidden
++    }
++
++    func toggleHidden(_ id: String) {
++        if self.hidden.contains(id) {
++            self.hidden.remove(id)
++        } else {
++            self.hidden.insert(id)
++        }
++    }
++}
++
++
++/// What the chat renderer needs to draw one message: its own text, unchanged, plus where
++/// Telegram's spoiler goes.
++public struct RedactRenderedText {
++    public let text: String
++    public let spoilers: [NSRange]
++    /// Which characters belong to which words, so a tap on the drawn text can find its word.
++    let pieces: [(range: NSRange, ids: [String], covered: Bool)]
++}
++
++/// The editing session behind the Redact screen. Messages are never altered: the only
++/// changes are spoilers over chosen words and media, the names shown for people, and
++/// which parts of the chat appear (times, photos, left-out messages).
++public final class RedactEditor {
++    public let conversation: RedactConversation
++    let state = RedactState()
++    let tokenizer: RedactTokenizer
++    private(set) var spoiledMedia = Set<String>()
++    /// People shown as "Person N" instead of their name and photo. Tap a person to toggle.
++    private(set) var hiddenPeople = Set<String>()
++    private var identityCache: [String: RedactPseudonyms.Identity]?
++
++    public init(conversation: RedactConversation) {
++        self.conversation = conversation
++        self.tokenizer = RedactTokenizer(conversation: conversation)
++        if let data = UserDefaults.standard.dictionary(forKey: "redact.options.v3") {
++            self.state.options.details = data["details"] as? Bool ?? false
++            self.state.options.showTimes = data["showTimes"] as? Bool ?? true
++            self.state.options.showPhotos = data["showPhotos"] as? Bool ?? true
++        }
++    }
++
++    func saveOptions() {
++        let options = self.state.options
++        UserDefaults.standard.set(["details": options.details, "showTimes": options.showTimes, "showPhotos": options.showPhotos], forKey: "redact.options.v3")
++        self.identityCache = nil
++    }
++
++    func changed() {
++        self.identityCache = nil
++    }
++
++    /// The whole edit at one moment: spoilers, left-out messages, hidden people and options.
++    struct Snapshot: Equatable {
++        let state: RedactState.Snapshot
++        let spoiledMedia: Set<String>
++        let hiddenPeople: Set<String>
++    }
++
++    var snapshot: Snapshot {
++        return Snapshot(state: self.state.snapshot, spoiledMedia: self.spoiledMedia, hiddenPeople: self.hiddenPeople)
++    }
++
++    func restore(_ snapshot: Snapshot) {
++        self.state.restore(snapshot.state)
++        self.spoiledMedia = snapshot.spoiledMedia
++        self.hiddenPeople = snapshot.hiddenPeople
++        self.saveOptions()
++    }
++
++    /// Everyone named in the selection, in the order they first appear (left-out messages last).
++    private var appearanceOrder: [String] {
++        let all = self.conversation.messages
++        var order: [String] = []
++        for message in all.filter({ !self.state.hidden.contains($0.id) }) + all.filter({ self.state.hidden.contains($0.id) }) {
++            order.append(message.authorId)
++            if let forwarded = message.forwardedFromId {
++                order.append(forwarded)
++            }
++            order.append(contentsOf: message.otherPersonIds)
++            if let replyAuthor = message.reply?.authorId {
++                order.append(replyAuthor)
++            }
++        }
++        var seen = Set<String>()
++        return order.filter { seen.insert($0).inserted }
++    }
++
++    /// "Person 1", "Person 2"… numbered among the hidden people only, so the image reads naturally.
++    private var identities: [String: RedactPseudonyms.Identity] {
++        if let identityCache = self.identityCache {
++            return identityCache
++        }
++        let result = RedactPseudonyms.assign(conversation: self.conversation, orderedPersonIds: self.appearanceOrder.filter { self.hiddenPeople.contains($0) })
++        self.identityCache = result
++        return result
++    }
++
++    // MARK: Options
++
++    public var namesChanged: Bool {
++        return !self.state.peek && !self.hiddenPeople.isEmpty
++    }
++
++    public var showsTimes: Bool {
++        return self.state.options.showTimes || self.state.peek
++    }
++
++    public var showsPhotos: Bool {
++        return self.state.options.showPhotos || self.state.peek
++    }
++
++    public var isPeeking: Bool {
++        return self.state.peek
++    }
++
++    public func isHidden(_ messageId: String) -> Bool {
++        return self.state.hidden.contains(messageId)
++    }
++
++    public func isMediaSpoiled(_ messageId: String) -> Bool {
++        return !self.state.peek && self.spoiledMedia.contains(messageId)
++    }
++
++    func toggleMediaSpoiler(_ messageId: String) {
++        if self.spoiledMedia.contains(messageId) {
++            self.spoiledMedia.remove(messageId)
++        } else {
++            self.spoiledMedia.insert(messageId)
++        }
++    }
++
++    // MARK: Names
++
++    /// The people whose names appear in the image, in order of appearance.
++    var people: [RedactPerson] {
++        return self.appearanceOrder.compactMap { self.conversation.person($0) }.filter { !$0.isSelf }
++    }
++
++    func defaultName(forPerson personId: String) -> String {
++        return self.identities[personId]?.pseudonym ?? "Person"
++    }
++
++    /// The name drawn for a person, or nil to show their real profile.
++    public func label(forPerson personId: String) -> String? {
++        if self.state.peek || !self.hiddenPeople.contains(personId) {
++            return nil
++        }
++        return self.identities[personId]?.pseudonym ?? "Person"
++    }
++
++    public func isPersonHidden(_ personId: String) -> Bool {
++        return self.hiddenPeople.contains(personId)
++    }
++
++    func togglePerson(_ personId: String) {
++        guard self.conversation.person(personId)?.isSelf == false else {
++            return
++        }
++        if self.hiddenPeople.contains(personId) {
++            self.hiddenPeople.remove(personId)
++        } else {
++            self.hiddenPeople.insert(personId)
++        }
++        self.identityCache = nil
++    }
++
++    /// Everyone but you, hidden or shown at once.
++    var allPeopleHidden: Bool {
++        let others = self.people.filter { !$0.isSelf }
++        return !others.isEmpty && others.allSatisfy { self.hiddenPeople.contains($0.id) }
++    }
++
++    func setAllPeopleHidden(_ hidden: Bool) {
++        let others = self.people.filter { !$0.isSelf }.map { $0.id }
++        if hidden {
++            self.hiddenPeople.formUnion(others)
++        } else {
++            self.hiddenPeople.subtract(others)
++        }
++        self.identityCache = nil
++    }
++
++    /// The people named on a message: who wrote it and who it came from.
++    public func personIds(onMessage messageId: String) -> [String] {
++        guard let message = self.conversation.messages.first(where: { $0.id == messageId }) else {
++            return []
++        }
++        var result = [message.authorId]
++        if let forwarded = message.forwardedFromId {
++            result.append(forwarded)
++        }
++        result.append(contentsOf: message.otherPersonIds)
++        return result.filter { self.conversation.person($0)?.isSelf == false }
++    }
++
++    /// What the image shows for a person right now.
++    public func displayedName(forPerson personId: String) -> String? {
++        return self.label(forPerson: personId) ?? self.conversation.person(personId)?.name
++    }
++
++    /// The order a person first appears in, for picking their colour.
++    public func order(ofPerson personId: String) -> Int? {
++        return self.identities[personId]?.order
++    }
++
++    // MARK: Text
++
++    public var includedCount: Int {
++        return self.conversation.messages.filter { !self.state.hidden.contains($0.id) }.count
++    }
++
++    public var coveredCount: Int {
++        var count = 0
++        for message in self.conversation.messages where !self.state.hidden.contains(message.id) && !message.isService {
++            count += self.render(message).spoilers.count
++            if self.isMediaSpoiled(message.id) {
++                count += 1
++            }
++        }
++        return count
++    }
++
++    public func render(messageId: String) -> RedactRenderedText? {
++        guard let message = self.conversation.messages.first(where: { $0.id == messageId }) else {
++            return nil
++        }
++        return self.render(message)
++    }
++
++    func render(_ message: RedactMessage) -> RedactRenderedText {
++        var tokens = self.tokenizer.tokens(for: message)
++        // A media label is not part of the text; drop it and the space after it so offsets match.
++        if tokens.first?.kind == .media {
++            tokens.removeFirst()
++            if tokens.first?.kind == .space && tokens.first?.text == " " {
++                tokens.removeFirst()
++            }
++        }
++        var spoilers: [NSRange] = []
++        var pieces: [(NSRange, [String], Bool)] = []
++        var location = 0
++        var open: NSRange?
++        for token in tokens {
++            let length = (token.text as NSString).length
++            let range = NSRange(location: location, length: length)
++            location += length
++            if token.kind == .space {
++                // A covered run continues across single-line spaces, so one spoiler covers it.
++                if var current = open, !token.text.contains("\n") {
++                    current.length += length
++                    open = current
++                } else if let current = open {
++                    spoilers.append(current)
++                    open = nil
++                }
++                continue
++            }
++            let covered = self.state.isCovered(token)
++            pieces.append((range, [token.id], covered))
++            if covered {
++                if let current = open {
++                    open = NSRange(location: current.location, length: range.location + range.length - current.location)
++                } else {
++                    open = range
++                }
++            } else if let current = open {
++                // Trailing spaces stay outside the spoiler.
++                let trimmed = (message.text as NSString).substring(with: current).replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
++                spoilers.append(NSRange(location: current.location, length: (trimmed as NSString).length))
++                open = nil
++            }
++        }
++        if let current = open {
++            let trimmed = (message.text as NSString).substring(with: current).replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
++            spoilers.append(NSRange(location: current.location, length: (trimmed as NSString).length))
++        }
++        return RedactRenderedText(text: message.text, spoilers: spoilers.filter { $0.length > 0 }, pieces: pieces.map { (range: $0.0, ids: $0.1, covered: $0.2) })
++    }
++
++    /// The word at a character of a message's text.
++    func piece(messageId: String, at index: Int) -> (ids: [String], covered: Bool)? {
++        guard let rendered = self.render(messageId: messageId) else {
++            return nil
++        }
++        for piece in rendered.pieces where NSLocationInRange(index, piece.range) {
++            return (piece.ids, piece.covered)
++        }
++        return nil
++    }
++}
+diff --git a/submodules/TelegramUI/Components/Redact/Sources/RedactPreview.swift b/submodules/TelegramUI/Components/Redact/Sources/RedactPreview.swift
+new file mode 100644
+index 00000000..a01edb53
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Redact/Sources/RedactPreview.swift
+@@ -0,0 +1,86 @@
++import Foundation
++import UIKit
++
++/// The live preview inside Redact. The chat controller supplies one that draws with
++/// Telegram's own message renderer, so the image looks exactly like the chat.
++public protocol RedactPreview: AnyObject {
++    var view: UIView { get }
++    /// Height of the drawn conversation at the view's current width.
++    var contentHeight: CGFloat { get }
++    var contentHeightChanged: (() -> Void)? { get set }
++    /// Redraws the messages after the editor changed.
++    func reload(animated: Bool)
++    /// What is under a point in the view: a message, the character of its text, or its media.
++    func hit(at point: CGPoint) -> RedactHit?
++    /// Shows a message as held (sinking slightly) while a hold is in progress.
++    func setPressed(messageId: String?)
++    func setTheme(index: Int)
++    /// How many images the selection is split into so every message stays readable.
++    var pageCount: Int { get }
++    /// One image per page, top to bottom.
++    func renderPages(completion: @escaping ([UIImage]) -> Void)
++}
++
++public struct RedactHit {
++    public let messageId: String
++    public let characterIndex: Int?
++    /// The point is on a photo or video that can take Telegram's media spoiler.
++    public let isOnMedia: Bool
++    /// Set when the tap was on a person's photo or name.
++    public let personId: String?
++
++    public init(messageId: String, characterIndex: Int?, isOnMedia: Bool, personId: String? = nil) {
++        self.messageId = messageId
++        self.characterIndex = characterIndex
++        self.isOnMedia = isOnMedia
++        self.personId = personId
++    }
++}
++
++/// One look offered in the theme strip.
++public struct RedactThemeOption {
++    public let name: String
++    public let thumbnail: UIImage
++    /// Set for Telegram's chat themes: drawn on the card, as in Chat Themes.
++    public let emoji: String?
++
++    public init(name: String, thumbnail: UIImage, emoji: String? = nil) {
++        self.emoji = emoji
++        self.name = name
++        self.thumbnail = thumbnail
++    }
++
++    /// A small picture of a theme: its wallpaper with an incoming and an outgoing bubble.
++    public static func thumbnail(background: UIImage?, backgroundColors: [UIColor], incoming: UIColor, outgoing: UIColor, size: CGSize = CGSize(width: 58.0, height: 58.0)) -> UIImage {
++        let format = UIGraphicsImageRendererFormat()
++        format.opaque = true
++        return UIGraphicsImageRenderer(size: size, format: format).image { renderer in
++            let context = renderer.cgContext
++            let rect = CGRect(origin: .zero, size: size)
++            if let background {
++                let scale = max(size.width / max(1.0, background.size.width), size.height / max(1.0, background.size.height))
++                let drawn = CGSize(width: background.size.width * scale, height: background.size.height * scale)
++                background.draw(in: CGRect(x: (size.width - drawn.width) / 2.0, y: (size.height - drawn.height) / 2.0, width: drawn.width, height: drawn.height))
++            } else if backgroundColors.count > 1, let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: backgroundColors.map { $0.cgColor } as CFArray, locations: nil) {
++                context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
++            } else {
++                context.setFillColor((backgroundColors.first ?? .gray).cgColor)
++                context.fill(rect)
++            }
++            let incomingRect = CGRect(x: 7.0, y: size.height * 0.34, width: size.width * 0.58, height: 14.0)
++            let outgoingRect = CGRect(x: size.width - 7.0 - size.width * 0.58, y: size.height * 0.34 + 20.0, width: size.width * 0.58, height: 14.0)
++            context.setFillColor(incoming.cgColor)
++            context.addPath(UIBezierPath(roundedRect: incomingRect, cornerRadius: 7.0).cgPath)
++            context.fillPath()
++            context.setFillColor(outgoing.cgColor)
++            context.addPath(UIBezierPath(roundedRect: outgoingRect, cornerRadius: 7.0).cgPath)
++            context.fillPath()
++        }
++    }
++}
++
++extension UIColor {
++    convenience init(rgb: UInt32, alpha: CGFloat = 1.0) {
++        self.init(red: CGFloat((rgb >> 16) & 0xff) / 255.0, green: CGFloat((rgb >> 8) & 0xff) / 255.0, blue: CGFloat(rgb & 0xff) / 255.0, alpha: alpha)
++    }
++}
+diff --git a/submodules/TelegramUI/Components/Redact/Sources/RedactScreen.swift b/submodules/TelegramUI/Components/Redact/Sources/RedactScreen.swift
+new file mode 100644
+index 00000000..45442e87
+--- /dev/null
++++ b/submodules/TelegramUI/Components/Redact/Sources/RedactScreen.swift
+@@ -0,0 +1,1418 @@
++import Foundation
++import UIKit
++import AsyncDisplayKit
++import Display
++
++/// The screen's colours, taken from the user's Telegram theme by the chat controller.
++public struct RedactChrome {
++    public let isDark: Bool
++    public let background: UIColor
++    public let surface: UIColor
++    public let text: UIColor
++    public let secondary: UIColor
++    public let accent: UIColor
++    public let onAccent: UIColor
++    public let separator: UIColor
++    public let dim: UIColor
++    public let switchOn: UIColor
++    public let sectionHeader: UIColor
++    public let placeholder: UIColor
++
++    public init(isDark: Bool, background: UIColor, surface: UIColor, text: UIColor, secondary: UIColor, accent: UIColor, onAccent: UIColor, separator: UIColor, dim: UIColor, switchOn: UIColor, sectionHeader: UIColor, placeholder: UIColor) {
++        self.switchOn = switchOn
++        self.sectionHeader = sectionHeader
++        self.placeholder = placeholder
++        self.isDark = isDark
++        self.background = background
++        self.surface = surface
++        self.text = text
++        self.secondary = secondary
++        self.accent = accent
++        self.onAccent = onAccent
++        self.separator = separator
++        self.dim = dim
++    }
++}
++
++/// Short texture ticks while brushing, a firmer one for a held message.
++final class RedactHaptics {
++    private let light = UIImpactFeedbackGenerator(style: .light)
++    private let medium = UIImpactFeedbackGenerator(style: .medium)
++    private let soft = UIImpactFeedbackGenerator(style: .soft)
++    private let selection = UISelectionFeedbackGenerator()
++    private var lastTick: CFTimeInterval = 0.0
++
++    func prepare() {
++        self.light.prepare()
++        self.selection.prepare()
++    }
++
++    /// Throttled, so a fast stroke reads as texture rather than a buzz.
++    func tick() {
++        let now = CACurrentMediaTime()
++        guard now - self.lastTick > 0.04 else {
++            return
++        }
++        self.lastTick = now
++        self.light.impactOccurred(intensity: 0.65)
++        self.light.prepare()
++    }
++
++    func hold() {
++        self.medium.impactOccurred(intensity: 0.85)
++    }
++
++    func soften() {
++        self.soft.impactOccurred(intensity: 0.5)
++    }
++
++    func select() {
++        self.selection.selectionChanged()
++        self.selection.prepare()
++    }
++}
++
++/// Redact: share selected messages as an image of the chat, with people renamed
++/// "Person 1", "Person 2"… and contact details under Telegram's spoiler.
++public final class RedactScreen: ViewController {
++    private let editor: RedactEditor
++    private let preview: RedactPreview
++    private let chrome: RedactChrome
++    private let themes: [RedactThemeOption]
++    private let share: (Int) -> Void
++    private var screenView: RedactScreenView?
++    private var didAppear = false
++
++    /// - Parameters:
++    ///   - preview: draws the conversation with Telegram's renderer.
++    ///   - themes: the looks offered for the image; the first is the chat's own.
++    ///   - share: called with the number of images when Share is tapped. The images themselves are drawn
++    ///     later, with `renderPages`, once the user has picked where they go.
++    public init(editor: RedactEditor, preview: RedactPreview, chrome: RedactChrome, themes: [RedactThemeOption], share: @escaping (Int) -> Void) {
++        self.editor = editor
++        self.preview = preview
++        self.chrome = chrome
++        self.themes = themes
++        self.share = share
++        super.init(navigationBarPresentationData: nil)
++        self.statusBar.statusBarStyle = .Ignore
++        self.blocksBackgroundWhenInOverlay = true
++    }
++
++    required init(coder aDecoder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    override public func loadDisplayNode() {
++        let editor = self.editor
++        let preview = self.preview
++        let chrome = self.chrome
++        let themes = self.themes
++        self.displayNode = ASDisplayNode(viewBlock: {
++            return RedactScreenView(editor: editor, preview: preview, chrome: chrome, themes: themes)
++        }, didLoad: nil)
++        self.displayNodeDidLoad()
++        self.screenView = self.displayNode.view as? RedactScreenView
++        self.screenView?.close = { [weak self] in
++            self?.dismissAnimated()
++        }
++        self.screenView?.nightModeChanged = self.nightModeChanged
++        self.screenView?.setNightModeButton(self.isNightMode)
++        self.screenView?.shareTapped = { [weak self] count in
++            self?.share(count)
++        }
++    }
++
++    override public func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
++        super.containerLayoutUpdated(layout, transition: transition)
++        let top = max(layout.statusBarHeight ?? 0.0, layout.safeInsets.top)
++        let bottom = max(layout.intrinsicInsets.bottom, layout.safeInsets.bottom)
++        self.screenView?.update(size: layout.size, top: top, bottom: bottom, sideInsets: layout.safeInsets.left)
++    }
++
++    override public func viewDidAppear(_ animated: Bool) {
++        super.viewDidAppear(animated)
++        if !self.didAppear {
++            self.didAppear = true
++            self.screenView?.animateIn()
++        }
++    }
++
++    /// Replaces a theme's thumbnail once Telegram has drawn its preview.
++    public func updateThemeThumbnail(index: Int, image: UIImage) {
++        self.screenView?.updateThemeThumbnail(index: index, image: image)
++    }
++
++    /// Swaps the offered looks (day and night sets), keeping the same position selected.
++    public func setThemes(_ themes: [RedactThemeOption]) {
++        self.screenView?.setThemes(themes)
++    }
++
++    /// Called when the moon button switches every theme to its night or day version.
++    public var nightModeChanged: ((Bool) -> Void)? {
++        didSet {
++            self.screenView?.nightModeChanged = self.nightModeChanged
++        }
++    }
++
++    public var isNightMode: Bool = false
++
++    /// Closes the sheet once the image has been sent or saved.
++    public func finish() {
++        self.dismissAnimated()
++    }
++
++    /// Steps out of sight at once (the user is back in the chat) while the images are drawn behind it.
++    public func hideForSending() {
++        self.screenView?.hideForSending()
++    }
++
++    /// Draws the final images, one per page, then calls back on the main queue.
++    public func renderPages(completion: @escaping ([UIImage]) -> Void) {
++        guard let screenView = self.screenView else {
++            completion([])
++            return
++        }
++        screenView.renderPages(completion: completion)
++    }
++
++    /// Removes the screen with no animation, after `hideForSending`.
++    public func finishImmediately() {
++        self.presentingViewController?.dismiss(animated: false, completion: nil)
++        self.dismiss()
++    }
++
++    private func dismissAnimated() {
++        self.screenView?.animateOut { [weak self] in
++            self?.presentingViewController?.dismiss(animated: false, completion: nil)
++            self?.dismiss()
++        }
++    }
++}
++
++// MARK: - Theme carousel
++
++/// One theme in the carousel, drawn like a card in Telegram's Chat Themes.
++private final class RedactThemeItem: UIControl {
++    let imageView = UIImageView()
++    private let ring = CAShapeLayer()
++    private let label = UILabel()
++    private let emojiLabel = UILabel()
++    private let chrome: RedactChrome
++    static let iconSize = CGSize(width: 82.0, height: 108.0)
++
++    init(option: RedactThemeOption, chrome: RedactChrome) {
++        self.chrome = chrome
++        super.init(frame: .zero)
++        self.imageView.contentMode = .scaleAspectFill
++        self.imageView.layer.cornerRadius = 15.0
++        self.imageView.layer.cornerCurve = .continuous
++        self.imageView.clipsToBounds = true
++        self.imageView.isUserInteractionEnabled = false
++        self.addSubview(self.imageView)
++        self.emojiLabel.font = UIFont.systemFont(ofSize: 26.0)
++        self.emojiLabel.textAlignment = .center
++        self.emojiLabel.isUserInteractionEnabled = false
++        self.emojiLabel.layer.shadowColor = UIColor.black.cgColor
++        self.emojiLabel.layer.shadowOpacity = 0.15
++        self.emojiLabel.layer.shadowRadius = 3.0
++        self.emojiLabel.layer.shadowOffset = CGSize(width: 0.0, height: 1.0)
++        self.addSubview(self.emojiLabel)
++        self.ring.fillColor = nil
++        self.ring.strokeColor = chrome.accent.cgColor
++        self.ring.lineWidth = 2.5
++        self.ring.opacity = 0.0
++        self.layer.addSublayer(self.ring)
++        self.label.font = UIFont.systemFont(ofSize: 13.0)
++        self.label.textColor = chrome.text
++        self.label.textAlignment = .center
++        self.label.adjustsFontSizeToFitWidth = true
++        self.label.minimumScaleFactor = 0.75
++        self.label.isUserInteractionEnabled = false
++        self.addSubview(self.label)
++        self.isAccessibilityElement = true
++        self.update(option: option)
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    func update(option: RedactThemeOption) {
++        self.imageView.image = option.thumbnail
++        self.emojiLabel.text = option.emoji
++        self.label.text = option.emoji == nil ? option.name : nil
++        self.accessibilityLabel = option.emoji.map { "\($0) theme" } ?? option.name
++    }
++
++    override var isHighlighted: Bool {
++        didSet {
++            UIView.animate(withDuration: self.isHighlighted ? 0.1 : 0.35, delay: 0.0, usingSpringWithDamping: 0.7, initialSpringVelocity: 0.0, options: [.allowUserInteraction, .beginFromCurrentState]) {
++                self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.94, y: 0.94) : .identity
++            }
++        }
++    }
++
++    func setSelected(_ selected: Bool, animated: Bool) {
++        self.accessibilityTraits = selected ? [.button, .selected] : .button
++        let changes = {
++            self.label.textColor = selected ? self.chrome.accent : self.chrome.text
++            self.label.font = selected ? UIFont.systemFont(ofSize: 13.0, weight: .semibold) : UIFont.systemFont(ofSize: 13.0)
++            // The selected card sits inside its ring, as in Telegram.
++            self.imageView.transform = selected ? CGAffineTransform(scaleX: 0.9, y: 0.92) : .identity
++        }
++        if animated {
++            UIView.animate(withDuration: 0.45, delay: 0.0, usingSpringWithDamping: 0.7, initialSpringVelocity: 0.0, options: [.beginFromCurrentState], animations: changes)
++            let fade = CABasicAnimation(keyPath: "opacity")
++            fade.fromValue = self.ring.presentation()?.opacity ?? self.ring.opacity
++            fade.toValue = selected ? 1.0 : 0.0
++            fade.duration = 0.2
++            self.ring.add(fade, forKey: "opacity")
++            if selected && !UIAccessibility.isReduceMotionEnabled {
++                // The theme's emoji hops, as when picking a chat theme.
++                self.emojiLabel.transform = CGAffineTransform(translationX: 0.0, y: -10.0).scaledBy(x: 1.35, y: 1.35)
++                UIView.animate(withDuration: 0.6, delay: 0.0, usingSpringWithDamping: 0.45, initialSpringVelocity: 0.0, options: [.beginFromCurrentState, .allowUserInteraction], animations: {
++                    self.emojiLabel.transform = .identity
++                })
++            }
++        } else {
++            changes()
++        }
++        self.ring.opacity = selected ? 1.0 : 0.0
++    }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        let size = RedactThemeItem.iconSize
++        self.imageView.bounds = CGRect(origin: .zero, size: size)
++        self.imageView.center = CGPoint(x: self.bounds.midX, y: size.height / 2.0)
++        self.ring.frame = CGRect(x: self.bounds.midX - size.width / 2.0, y: 0.0, width: size.width, height: size.height)
++        self.ring.path = UIBezierPath(roundedRect: CGRect(x: 0.0, y: 0.0, width: size.width, height: size.height), cornerRadius: 15.0).cgPath
++        self.emojiLabel.frame = CGRect(x: 0.0, y: size.height - 38.0, width: self.bounds.width, height: 30.0)
++        self.label.frame = CGRect(x: -4.0, y: size.height + 6.0, width: self.bounds.width + 8.0, height: 16.0)
++    }
++}
++
++// MARK: - List rows (Telegram's grouped list style)
++
++private final class RedactSection: UIView {
++    let header = UILabel()
++    let footer = UILabel()
++    let card = UIView()
++    private(set) var rows: [UIView] = []
++    private var separators: [UIView] = []
++    private let chrome: RedactChrome
++
++    init(header: String?, footer: String?, chrome: RedactChrome) {
++        self.chrome = chrome
++        super.init(frame: .zero)
++        self.header.text = header?.uppercased()
++        self.header.font = UIFont.systemFont(ofSize: 13.0)
++        self.header.textColor = chrome.sectionHeader
++        self.header.isHidden = header == nil
++        self.addSubview(self.header)
++        self.card.backgroundColor = chrome.surface
++        self.card.layer.cornerRadius = 26.0
++        self.card.layer.cornerCurve = .continuous
++        self.card.clipsToBounds = true
++        self.addSubview(self.card)
++        self.footer.text = footer
++        self.footer.numberOfLines = 0
++        self.footer.font = UIFont.systemFont(ofSize: 13.0)
++        self.footer.textColor = chrome.sectionHeader
++        self.footer.isHidden = footer == nil
++        self.addSubview(self.footer)
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    func setRows(_ rows: [UIView]) {
++        self.rows.forEach { $0.removeFromSuperview() }
++        self.separators.forEach { $0.removeFromSuperview() }
++        self.separators.removeAll()
++        self.rows = rows
++        for (index, row) in rows.enumerated() {
++            self.card.addSubview(row)
++            if index > 0 {
++                let separator = UIView()
++                separator.backgroundColor = self.chrome.separator
++                self.card.addSubview(separator)
++                self.separators.append(separator)
++            }
++        }
++    }
++
++    /// Lays the section out at a width and returns its height.
++    func layout(width: CGFloat) -> CGFloat {
++        var y: CGFloat = 0.0
++        if !self.header.isHidden {
++            self.header.frame = CGRect(x: 16.0, y: 0.0, width: width - 32.0, height: 18.0)
++            y += 25.0
++        }
++        var rowY: CGFloat = 0.0
++        for (index, row) in self.rows.enumerated() {
++            let height: CGFloat = 44.0
++            row.frame = CGRect(x: 0.0, y: rowY, width: width, height: height)
++            if index > 0 {
++                let inset: CGFloat = (row is RedactPersonRow) ? 58.0 : 16.0
++                self.separators[index - 1].frame = CGRect(x: inset, y: rowY, width: width - inset, height: 1.0 / UIScreen.main.scale)
++            }
++            rowY += height
++        }
++        self.card.frame = CGRect(x: 0.0, y: y, width: width, height: rowY)
++        y += rowY
++        if !self.footer.isHidden {
++            let size = self.footer.sizeThatFits(CGSize(width: width - 32.0, height: .greatestFiniteMagnitude))
++            self.footer.frame = CGRect(x: 16.0, y: y + 7.0, width: width - 32.0, height: ceil(size.height))
++            y += 7.0 + ceil(size.height)
++        }
++        return y
++    }
++}
++
++/// A row with a title and a switch, as in Telegram's settings.
++private final class RedactSwitchRow: UIView {
++    let titleLabel = UILabel()
++    let toggle = UISwitch()
++    var changed: ((Bool) -> Void)?
++
++    init(title: String, isOn: Bool, chrome: RedactChrome) {
++        super.init(frame: .zero)
++        self.titleLabel.text = title
++        self.titleLabel.font = UIFont.systemFont(ofSize: 17.0)
++        self.titleLabel.textColor = chrome.text
++        self.addSubview(self.titleLabel)
++        self.toggle.isOn = isOn
++        self.toggle.onTintColor = chrome.switchOn
++        self.toggle.addTarget(self, action: #selector(self.switched), for: .valueChanged)
++        self.addSubview(self.toggle)
++        self.isAccessibilityElement = false
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    @objc private func switched() {
++        self.changed?(self.toggle.isOn)
++    }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        let switchSize = self.toggle.intrinsicContentSize
++        self.toggle.frame = CGRect(x: self.bounds.width - 16.0 - switchSize.width, y: (self.bounds.height - switchSize.height) / 2.0, width: switchSize.width, height: switchSize.height)
++        self.titleLabel.frame = CGRect(x: 16.0, y: 0.0, width: self.toggle.frame.minX - 24.0, height: self.bounds.height)
++    }
++}
++
++/// Telegram's liquid glass (iOS 26), or a material blur on older systems.
++enum RedactGlass {
++    static func make(tint: UIColor?, interactive: Bool, fallback: UIColor) -> UIVisualEffectView {
++        if #available(iOS 26.0, *) {
++            let effect = UIGlassEffect(style: .regular)
++            effect.tintColor = tint
++            effect.isInteractive = interactive
++            let view = UIVisualEffectView(effect: effect)
++            view.isUserInteractionEnabled = false
++            return view
++        }
++        let view = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
++        view.backgroundColor = tint ?? fallback
++        view.clipsToBounds = true
++        view.isUserInteractionEnabled = false
++        return view
++    }
++}
++
++/// A person in the selection: Telegram's coloured initial, their name, and whether the image hides them.
++private final class RedactPersonRow: UIView {
++    let personId: String
++    let toggle = UISwitch()
++    private let avatar = UILabel()
++    private let titleLabel = UILabel()
++    var changed: ((Bool) -> Void)?
++
++    init(personId: String, name: String, colorIndex: Int, chrome: RedactChrome) {
++        self.personId = personId
++        super.init(frame: .zero)
++        let colors: [UInt32] = [0xFF516A, 0xFFA85C, 0x665FFF, 0x54CB68, 0x28C9B7, 0x2A9EF1, 0xD669ED]
++        self.avatar.backgroundColor = UIColor(rgb: colors[colorIndex % colors.count])
++        self.avatar.text = name.split(separator: " ").prefix(2).compactMap { $0.first }.map(String.init).joined().uppercased()
++        self.avatar.textColor = .white
++        self.avatar.font = UIFont.systemFont(ofSize: 13.0, weight: .semibold)
++        self.avatar.textAlignment = .center
++        self.avatar.layer.cornerRadius = 15.0
++        self.avatar.clipsToBounds = true
++        self.addSubview(self.avatar)
++        self.titleLabel.text = name
++        self.titleLabel.font = UIFont.systemFont(ofSize: 17.0)
++        self.titleLabel.textColor = chrome.text
++        self.addSubview(self.titleLabel)
++        self.toggle.onTintColor = chrome.switchOn
++        self.toggle.addTarget(self, action: #selector(self.switched), for: .valueChanged)
++        self.addSubview(self.toggle)
++        self.toggle.accessibilityLabel = "Hide \(name)"
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    @objc private func switched() {
++        self.changed?(self.toggle.isOn)
++    }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        self.avatar.frame = CGRect(x: 16.0, y: (self.bounds.height - 30.0) / 2.0, width: 30.0, height: 30.0)
++        let switchSize = self.toggle.intrinsicContentSize
++        self.toggle.frame = CGRect(x: self.bounds.width - 16.0 - switchSize.width, y: (self.bounds.height - switchSize.height) / 2.0, width: switchSize.width, height: switchSize.height)
++        self.titleLabel.frame = CGRect(x: 58.0, y: 0.0, width: self.toggle.frame.minX - 66.0, height: self.bounds.height)
++    }
++}
++
++// MARK: - Screen view
++
++final class RedactScreenView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
++    private let editor: RedactEditor
++    private let preview: RedactPreview
++    private let chrome: RedactChrome
++    private var themes: [RedactThemeOption]
++    private var themeIndex = 0
++    private let haptics = RedactHaptics()
++    private let dimView = UIView()
++    private let sheet = UIView()
++    private let cancelButton = UIButton(type: .custom)
++    private let cancelGlass: UIVisualEffectView
++    private let compareGlass: UIVisualEffectView
++    private let shareGlass: UIVisualEffectView
++    private let titleLabel = UILabel()
++    private let subtitleLabel = UILabel()
++    private let compareButton = UIButton(type: .custom)
++    private let previewScroll = UIScrollView()
++    private let previewContainer = UIView()
++    private let settingsScroll = UIScrollView()
++    private let settingsDivider = UIView()
++    private let themeHeader = UILabel()
++    private let themeStrip = UIScrollView()
++    private let nightButton = UIButton(type: .custom)
++    private var nightGlass: UIVisualEffectView?
++    private var isNight = false
++    var nightModeChanged: ((Bool) -> Void)?
++    private var themeItems: [RedactThemeItem] = []
++    private let appearanceSection: RedactSection
++    private let peopleSection: RedactSection
++    private let spoilerSection: RedactSection
++    private let photosRow: RedactSwitchRow
++    private let timesRow: RedactSwitchRow
++    private let namesRow: RedactSwitchRow
++    private var personRows: [RedactPersonRow] = []
++    private let detailsRow: RedactSwitchRow
++    private let bottomPanel = UIView()
++    private let shareButton = UIButton(type: .custom)
++    private let shareSpinner = UIActivityIndicatorView(style: .medium)
++    private let brushGesture = UIPanGestureRecognizer()
++
++    var close: (() -> Void)?
++    var shareTapped: ((Int) -> Void)?
++
++    private var size = CGSize()
++    private var top: CGFloat = 0.0
++    private var bottom: CGFloat = 0.0
++    private var sideInsets: CGFloat = 0.0
++    private var keyboardHeight: CGFloat = 0.0
++    private weak var dragGesture: UIPanGestureRecognizer?
++
++    private var brushCovering: Bool?
++    private var brushTouched = Set<String>()
++    private var brushLast: CGPoint?
++
++    // Undo: every change can be taken back, one step at a time.
++    private let undoButton = UIButton(type: .custom)
++    private let undoGlass: UIVisualEffectView
++    private var undoStack: [RedactEditor.Snapshot] = []
++    private var committed: RedactEditor.Snapshot
++    private var isStroking = false
++    private var undoVisible = false
++
++    init(editor: RedactEditor, preview: RedactPreview, chrome: RedactChrome, themes: [RedactThemeOption]) {
++        self.editor = editor
++        self.preview = preview
++        self.chrome = chrome
++        self.themes = themes
++        let options = editor.state.options
++        self.photosRow = RedactSwitchRow(title: "Show Profile Photos", isOn: options.showPhotos, chrome: chrome)
++        self.timesRow = RedactSwitchRow(title: "Show Time", isOn: options.showTimes, chrome: chrome)
++        self.namesRow = RedactSwitchRow(title: "Hide Everyone", isOn: editor.allPeopleHidden, chrome: chrome)
++        self.detailsRow = RedactSwitchRow(title: "Spoiler Links & Numbers", isOn: options.details, chrome: chrome)
++        self.appearanceSection = RedactSection(header: nil, footer: nil, chrome: chrome)
++        self.peopleSection = RedactSection(header: "People", footer: "Tap a photo or name in the preview to hide that person.", chrome: chrome)
++        self.cancelGlass = RedactGlass.make(tint: nil, interactive: true, fallback: chrome.surface)
++        self.compareGlass = RedactGlass.make(tint: nil, interactive: true, fallback: chrome.surface)
++        self.shareGlass = RedactGlass.make(tint: chrome.accent, interactive: true, fallback: chrome.accent)
++        self.spoilerSection = RedactSection(header: "Spoilers", footer: "Tap words or photos to hide them. Hold a message to leave it out.", chrome: chrome)
++        self.undoGlass = RedactGlass.make(tint: nil, interactive: true, fallback: chrome.surface)
++        self.committed = editor.snapshot
++        super.init(frame: .zero)
++
++        self.dimView.backgroundColor = chrome.dim
++        self.dimView.alpha = 0.0
++        self.dimView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.closePressed)))
++        self.addSubview(self.dimView)
++
++        self.sheet.backgroundColor = chrome.background
++        // A floating card, like Telegram's share sheet on iOS 26.
++        self.sheet.layer.cornerRadius = 40.0
++        self.sheet.layer.cornerCurve = .continuous
++        self.sheet.clipsToBounds = true
++        self.addSubview(self.sheet)
++
++        self.cancelButton.insertSubview(self.cancelGlass, at: 0)
++        self.cancelButton.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17.0, weight: .semibold)), for: .normal)
++        self.cancelButton.tintColor = chrome.text
++        self.cancelButton.accessibilityLabel = "Cancel"
++        self.cancelButton.addTarget(self, action: #selector(self.closePressed), for: .touchUpInside)
++        self.sheet.addSubview(self.cancelButton)
++
++        self.titleLabel.text = "Share as Image"
++        self.titleLabel.font = UIFont.systemFont(ofSize: 17.0, weight: .semibold)
++        self.titleLabel.textColor = chrome.text
++        self.titleLabel.textAlignment = .center
++        self.titleLabel.accessibilityTraits = .header
++        self.sheet.addSubview(self.titleLabel)
++
++        self.subtitleLabel.font = UIFont.systemFont(ofSize: 13.0)
++        self.subtitleLabel.textColor = chrome.secondary
++        self.subtitleLabel.textAlignment = .center
++        self.sheet.addSubview(self.subtitleLabel)
++
++        self.compareButton.insertSubview(self.compareGlass, at: 0)
++        self.compareButton.setImage(UIImage(systemName: "eye", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17.0, weight: .semibold)), for: .normal)
++        self.compareButton.tintColor = chrome.text
++        self.compareButton.accessibilityLabel = "Hold to see the original"
++        self.compareButton.addTarget(self, action: #selector(self.compareDown), for: .touchDown)
++        self.compareButton.addTarget(self, action: #selector(self.compareUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
++        self.sheet.addSubview(self.compareButton)
++
++        self.previewScroll.showsVerticalScrollIndicator = false
++        self.previewScroll.alwaysBounceVertical = true
++        self.previewScroll.delaysContentTouches = false
++        self.previewScroll.contentInsetAdjustmentBehavior = .never
++        self.previewContainer.layer.cornerRadius = 26.0
++        self.previewContainer.layer.cornerCurve = .continuous
++        self.previewContainer.clipsToBounds = true
++        // Telegram's message nodes carry gesture recognizers of their own; the preview is a picture
++        // here, so every touch goes to the container's tap, hold and brush instead.
++        preview.view.isUserInteractionEnabled = false
++        self.previewContainer.addSubview(preview.view)
++        self.previewScroll.addSubview(self.previewContainer)
++        self.sheet.addSubview(self.previewScroll)
++
++        self.undoButton.insertSubview(self.undoGlass, at: 0)
++        self.undoButton.setImage(UIImage(systemName: "arrow.uturn.backward", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.0, weight: .bold)), for: .normal)
++        self.undoButton.setTitle(" Undo", for: .normal)
++        self.undoButton.titleLabel?.font = UIFont.systemFont(ofSize: 15.0, weight: .semibold)
++        self.undoButton.setTitleColor(chrome.text, for: .normal)
++        self.undoButton.tintColor = chrome.text
++        self.undoButton.accessibilityLabel = "Undo"
++        self.undoButton.addTarget(self, action: #selector(self.undoPressed), for: .touchUpInside)
++        self.undoButton.alpha = 0.0
++        self.undoButton.transform = CGAffineTransform(scaleX: 0.5, y: 0.5)
++        self.undoButton.isUserInteractionEnabled = false
++        self.sheet.addSubview(self.undoButton)
++
++        // Tap a word or photo to spoiler it, brush across words, hold a message to leave it out.
++        let tap = UITapGestureRecognizer(target: self, action: #selector(self.previewTapped(_:)))
++        self.previewContainer.addGestureRecognizer(tap)
++        let hold = UILongPressGestureRecognizer(target: self, action: #selector(self.previewHeld(_:)))
++        hold.minimumPressDuration = 0.45
++        self.previewContainer.addGestureRecognizer(hold)
++        tap.require(toFail: hold)
++        self.brushGesture.addTarget(self, action: #selector(self.previewBrushed(_:)))
++        self.brushGesture.delegate = self
++        self.previewContainer.addGestureRecognizer(self.brushGesture)
++        self.previewScroll.panGestureRecognizer.require(toFail: self.brushGesture)
++
++        self.settingsDivider.backgroundColor = chrome.separator
++        self.sheet.addSubview(self.settingsDivider)
++        self.settingsScroll.showsVerticalScrollIndicator = false
++        self.settingsScroll.alwaysBounceVertical = true
++        self.settingsScroll.keyboardDismissMode = .interactive
++        self.settingsScroll.contentInsetAdjustmentBehavior = .never
++        self.sheet.addSubview(self.settingsScroll)
++
++        self.themeHeader.text = "CHAT THEME"
++        let nightGlass = RedactGlass.make(tint: nil, interactive: true, fallback: chrome.surface)
++        self.nightGlass = nightGlass
++        self.nightButton.insertSubview(nightGlass, at: 0)
++        self.nightButton.tintColor = chrome.text
++        self.nightButton.accessibilityLabel = "Night themes"
++        self.nightButton.addTarget(self, action: #selector(self.nightPressed), for: .touchUpInside)
++        self.settingsScroll.addSubview(self.nightButton)
++        self.setNightModeButton(false)
++        self.themeHeader.font = UIFont.systemFont(ofSize: 13.0)
++        self.themeHeader.textColor = chrome.sectionHeader
++        self.settingsScroll.addSubview(self.themeHeader)
++        self.themeStrip.showsHorizontalScrollIndicator = false
++        self.themeStrip.alwaysBounceHorizontal = true
++        self.themeStrip.backgroundColor = chrome.surface
++        self.themeStrip.layer.cornerRadius = 26.0
++        self.themeStrip.layer.cornerCurve = .continuous
++        for (index, option) in themes.enumerated() {
++            let item = RedactThemeItem(option: option, chrome: chrome)
++            item.tag = index
++            item.setSelected(index == 0, animated: false)
++            item.addTarget(self, action: #selector(self.themePressed(_:)), for: .touchUpInside)
++            self.themeItems.append(item)
++            self.themeStrip.addSubview(item)
++        }
++        self.settingsScroll.addSubview(self.themeStrip)
++
++        self.appearanceSection.setRows([self.photosRow, self.timesRow])
++        self.settingsScroll.addSubview(self.appearanceSection)
++        self.settingsScroll.addSubview(self.peopleSection)
++        self.spoilerSection.setRows([self.detailsRow])
++        self.settingsScroll.addSubview(self.spoilerSection)
++
++        self.photosRow.changed = { [weak self] isOn in
++            self?.setOption { $0.showPhotos = isOn }
++        }
++        self.timesRow.changed = { [weak self] isOn in
++            self?.setOption { $0.showTimes = isOn }
++        }
++        self.namesRow.changed = { [weak self] isOn in
++            guard let self else {
++                return
++            }
++            self.editor.setAllPeopleHidden(isOn)
++            self.haptics.select()
++            self.edited(animated: true)
++        }
++        self.detailsRow.changed = { [weak self] _ in
++            guard let self else {
++                return
++            }
++            self.editor.state.toggleDetails()
++            self.editor.saveOptions()
++            self.haptics.select()
++            self.edited(animated: true)
++        }
++
++        self.bottomPanel.backgroundColor = chrome.background
++        self.sheet.addSubview(self.bottomPanel)
++        self.shareButton.insertSubview(self.shareGlass, at: 0)
++        self.shareButton.setTitle("Share Image", for: .normal)
++        self.shareButton.setTitleColor(chrome.onAccent, for: .normal)
++        self.shareButton.titleLabel?.font = UIFont.systemFont(ofSize: 17.0, weight: .semibold)
++        self.shareButton.addTarget(self, action: #selector(self.sharePressed), for: .touchUpInside)
++        for (button, scale) in [(self.shareButton, 0.96), (self.cancelButton, 0.86), (self.compareButton, 0.86), (self.nightButton, 0.84), (self.undoButton, 0.9)] as [(UIButton, CGFloat)] {
++            RedactScreenView.addPressSpring(to: button, scale: scale)
++        }
++        self.shareSpinner.color = chrome.onAccent
++        self.shareSpinner.hidesWhenStopped = true
++        self.shareButton.addSubview(self.shareSpinner)
++        self.bottomPanel.addSubview(self.shareButton)
++
++        let pan = UIPanGestureRecognizer(target: self, action: #selector(self.sheetPanned(_:)))
++        pan.delegate = self
++        self.sheet.addGestureRecognizer(pan)
++        self.dragGesture = pan
++
++        preview.contentHeightChanged = { [weak self] in
++            self?.setNeedsLayout()
++            // The page count follows the height; keep the subtitle and button in step.
++            self?.refresh(animated: true)
++        }
++        NotificationCenter.default.addObserver(self, selector: #selector(self.keyboardChanged(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
++        self.rebuildPeople()
++        self.refresh(animated: false)
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    deinit {
++        NotificationCenter.default.removeObserver(self)
++    }
++
++    func setNightModeButton(_ night: Bool) {
++        self.isNight = night
++        let name = night ? "sun.max.fill" : "moon.fill"
++        self.nightButton.setImage(UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15.0, weight: .semibold)), for: .normal)
++        self.nightButton.accessibilityLabel = night ? "Day themes" : "Night themes"
++    }
++
++    @objc private func nightPressed() {
++        let night = !self.isNight
++        self.haptics.select()
++        self.setNightModeButton(night)
++        if let imageView = self.nightButton.imageView, !UIAccessibility.isReduceMotionEnabled {
++            // The moon and sun turn into each other.
++            imageView.transform = CGAffineTransform(rotationAngle: night ? -CGFloat.pi / 1.6 : CGFloat.pi / 1.6).scaledBy(x: 0.3, y: 0.3)
++            imageView.alpha = 0.0
++            UIView.animate(withDuration: 0.6, delay: 0.0, usingSpringWithDamping: 0.6, initialSpringVelocity: 0.0, options: [.beginFromCurrentState], animations: {
++                imageView.transform = .identity
++                imageView.alpha = 1.0
++            })
++        }
++        self.nightModeChanged?(night)
++    }
++
++    func setThemes(_ themes: [RedactThemeOption]) {
++        self.themes = themes
++        if themes.count == self.themeItems.count {
++            for (index, option) in themes.enumerated() {
++                let item = self.themeItems[index]
++                UIView.transition(with: item, duration: 0.25, options: .transitionCrossDissolve, animations: {
++                    item.update(option: option)
++                })
++            }
++            return
++        }
++        self.themeItems.forEach { $0.removeFromSuperview() }
++        self.themeItems = themes.enumerated().map { index, option in
++            let item = RedactThemeItem(option: option, chrome: self.chrome)
++            item.tag = index
++            item.setSelected(index == self.themeIndex, animated: false)
++            item.addTarget(self, action: #selector(self.themePressed(_:)), for: .touchUpInside)
++            self.themeStrip.addSubview(item)
++            return item
++        }
++        self.setNeedsLayout()
++    }
++
++    func updateThemeThumbnail(index: Int, image: UIImage) {
++        guard index < self.themeItems.count else {
++            return
++        }
++        UIView.transition(with: self.themeItems[index].imageView, duration: 0.2, options: .transitionCrossDissolve, animations: {
++            self.themeItems[index].imageView.image = image
++        })
++    }
++
++    // MARK: Layout
++
++    func update(size: CGSize, top: CGFloat, bottom: CGFloat, sideInsets: CGFloat) {
++        self.size = size
++        self.top = top
++        self.bottom = bottom
++        self.sideInsets = sideInsets
++        self.setNeedsLayout()
++        self.layoutIfNeeded()
++    }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        let size = self.size == .zero ? self.bounds.size : self.size
++        self.dimView.frame = CGRect(origin: .zero, size: size)
++
++        let sheetTop = self.top + 8.0
++        let margin: CGFloat = 6.0
++        let sheetFrame = CGRect(x: margin, y: sheetTop, width: size.width - margin * 2.0, height: size.height - sheetTop - margin)
++        self.sheet.bounds = CGRect(origin: .zero, size: sheetFrame.size)
++        self.sheet.center = CGPoint(x: sheetFrame.midX, y: sheetFrame.midY)
++
++        let width = sheetFrame.width
++        let side: CGFloat = max(16.0, self.sideInsets + 16.0)
++        let content = min(width - side * 2.0, 460.0)
++        let left = floor((width - content) / 2.0)
++
++        let headerButton: CGFloat = 44.0
++        RedactScreenView.place(self.cancelButton, CGRect(x: left, y: 16.0, width: headerButton, height: headerButton))
++        RedactScreenView.place(self.compareButton, CGRect(x: left + content - headerButton, y: 16.0, width: headerButton, height: headerButton))
++        for (button, glass) in [(self.cancelButton, self.cancelGlass), (self.compareButton, self.compareGlass)] {
++            glass.frame = button.bounds
++            glass.layer.cornerRadius = headerButton / 2.0
++            glass.clipsToBounds = true
++            // The icon sits on the glass, not under it.
++            if let imageView = button.imageView {
++                button.bringSubviewToFront(imageView)
++            }
++        }
++        self.titleLabel.frame = CGRect(x: left + 56.0, y: 17.0, width: content - 112.0, height: 22.0)
++        self.subtitleLabel.frame = CGRect(x: left + 56.0, y: 39.0, width: content - 112.0, height: 17.0)
++
++        // Share button, a glass capsule pinned to the bottom.
++        let buttonHeight: CGFloat = 52.0
++        let bottomInset = max(self.bottom - margin, 14.0)
++        let panelHeight = buttonHeight + 12.0 + bottomInset
++        let bottomPanelFrame = CGRect(x: 0.0, y: sheetFrame.height - panelHeight, width: width, height: panelHeight)
++        RedactScreenView.place(self.bottomPanel, bottomPanelFrame)
++        RedactScreenView.place(self.shareButton, CGRect(x: left, y: 8.0, width: content, height: buttonHeight))
++        self.shareGlass.frame = self.shareButton.bounds
++        self.shareGlass.layer.cornerRadius = buttonHeight / 2.0
++        self.shareGlass.layer.cornerCurve = .continuous
++        self.shareGlass.clipsToBounds = true
++        if let titleLabel = self.shareButton.titleLabel {
++            self.shareButton.bringSubviewToFront(titleLabel)
++        }
++        self.shareButton.bringSubviewToFront(self.shareSpinner)
++        self.shareSpinner.center = CGPoint(x: content - 28.0, y: buttonHeight / 2.0)
++
++        // The preview takes up to about half the sheet; the settings scroll beneath it.
++        let contentTop: CGFloat = 72.0
++        let available = bottomPanelFrame.minY - contentTop
++        let previewHeight = max(120.0, self.preview.contentHeight)
++        let previewViewport = min(previewHeight + 8.0, floor(available * 0.52))
++        let previewFrame = CGRect(x: 0.0, y: contentTop, width: width, height: previewViewport)
++        RedactScreenView.place(self.previewScroll, previewFrame)
++        if self.preview.view.bounds.width != content {
++            self.preview.view.frame = CGRect(x: 0.0, y: 0.0, width: content, height: max(1.0, self.preview.view.bounds.height))
++            self.preview.reload(animated: false)
++        }
++        let height = max(120.0, self.preview.contentHeight)
++        self.preview.view.frame = CGRect(x: 0.0, y: 0.0, width: content, height: height)
++        self.previewContainer.bounds = CGRect(x: 0.0, y: 0.0, width: content, height: height)
++        self.previewContainer.center = CGPoint(x: left + content / 2.0, y: height / 2.0)
++        self.previewScroll.contentSize = CGSize(width: width, height: height + 8.0)
++
++        // Undo floats in the preview's bottom corner.
++        let undoSize = CGSize(width: 96.0, height: 38.0)
++        RedactScreenView.place(self.undoButton, CGRect(x: left + content - 10.0 - undoSize.width, y: previewFrame.maxY - 12.0 - undoSize.height, width: undoSize.width, height: undoSize.height))
++        self.undoGlass.frame = self.undoButton.bounds
++        self.undoGlass.layer.cornerRadius = undoSize.height / 2.0
++        self.undoGlass.clipsToBounds = true
++        if let imageView = self.undoButton.imageView {
++            self.undoButton.bringSubviewToFront(imageView)
++        }
++        if let titleLabel = self.undoButton.titleLabel {
++            self.undoButton.bringSubviewToFront(titleLabel)
++        }
++
++        let settingsTop = previewFrame.maxY + 8.0
++        self.settingsDivider.frame = CGRect(x: 0.0, y: settingsTop - 0.5, width: width, height: 1.0 / UIScreen.main.scale)
++        self.settingsDivider.alpha = self.settingsScroll.contentOffset.y > 1.0 ? 1.0 : 0.0
++        RedactScreenView.place(self.settingsScroll, CGRect(x: 0.0, y: settingsTop, width: width, height: max(0.0, bottomPanelFrame.minY - settingsTop)))
++
++        var y: CGFloat = 14.0
++        self.themeHeader.frame = CGRect(x: left + 16.0, y: y, width: content - 80.0, height: 18.0)
++        RedactScreenView.place(self.nightButton, CGRect(x: left + content - 40.0, y: y - 12.0, width: 36.0, height: 36.0))
++        if let nightGlass = self.nightGlass {
++            nightGlass.frame = self.nightButton.bounds
++            nightGlass.layer.cornerRadius = 18.0
++            nightGlass.clipsToBounds = true
++            if let imageView = self.nightButton.imageView {
++                self.nightButton.bringSubviewToFront(imageView)
++            }
++        }
++        y += 25.0
++        let itemWidth: CGFloat = RedactThemeItem.iconSize.width
++        let itemGap: CGFloat = 12.0
++        let stripHeight: CGFloat = RedactThemeItem.iconSize.height + 30.0
++        self.themeStrip.frame = CGRect(x: left, y: y, width: content, height: stripHeight + 16.0)
++        for (index, item) in self.themeItems.enumerated() {
++            RedactScreenView.place(item, CGRect(x: 14.0 + CGFloat(index) * (itemWidth + itemGap), y: 12.0, width: itemWidth, height: stripHeight))
++        }
++        self.themeStrip.contentSize = CGSize(width: 28.0 + CGFloat(self.themeItems.count) * (itemWidth + itemGap) - itemGap, height: stripHeight + 16.0)
++        y += stripHeight + 16.0 + 24.0
++
++        for section in [self.appearanceSection, self.peopleSection, self.spoilerSection] {
++            let sectionHeight = section.layout(width: content)
++            section.frame = CGRect(x: left, y: y, width: content, height: sectionHeight)
++            y += sectionHeight + 24.0
++        }
++        self.settingsScroll.contentSize = CGSize(width: width, height: y)
++        self.settingsScroll.contentInset.bottom = max(0.0, self.keyboardHeight - panelHeight)
++    }
++
++    /// Lays a view out without disturbing a running scale animation.
++    private static func place(_ view: UIView, _ frame: CGRect) {
++        // A scroll view's bounds origin is its scroll position, so it is kept.
++        view.bounds = CGRect(origin: view.bounds.origin, size: frame.size)
++        view.center = CGPoint(x: frame.midX, y: frame.midY)
++    }
++
++    func scrollViewDidScroll(_ scrollView: UIScrollView) {
++        self.settingsDivider.alpha = self.settingsScroll.contentOffset.y > 1.0 ? 1.0 : 0.0
++    }
++
++    @objc private func keyboardChanged(_ notification: Notification) {
++        guard let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect, let window = self.window else {
++            return
++        }
++        let local = self.convert(frame, from: window.screen.coordinateSpace)
++        self.keyboardHeight = max(0.0, self.bounds.height - local.minY)
++        self.setNeedsLayout()
++        UIView.animate(withDuration: 0.25) {
++            self.layoutIfNeeded()
++        }
++    }
++
++    // MARK: People
++
++    /// One switch per person, with their colour, so hiding someone is a tap away here too.
++    private func rebuildPeople() {
++        let people = self.editor.people
++        if self.personRows.map({ $0.personId }) != people.map({ $0.id }) {
++            self.personRows = people.enumerated().map { index, person in
++                let row = RedactPersonRow(personId: person.id, name: person.name, colorIndex: index, chrome: self.chrome)
++                row.changed = { [weak self] _ in
++                    guard let self else {
++                        return
++                    }
++                    self.editor.togglePerson(person.id)
++                    self.haptics.select()
++                    self.edited(animated: true)
++                }
++                return row
++            }
++            self.peopleSection.setRows(people.count > 1 ? [self.namesRow] + self.personRows : self.personRows)
++            self.setNeedsLayout()
++        }
++    }
++
++    // MARK: State
++
++    private func setOption(_ update: (inout RedactState.Options) -> Void) {
++        update(&self.editor.state.options)
++        self.editor.saveOptions()
++        self.haptics.select()
++        self.edited(animated: true)
++    }
++
++    private func refresh(animated: Bool) {
++        let total = self.editor.conversation.messages.count
++        let included = self.editor.includedCount
++        let covered = self.editor.coveredCount
++        var parts = [included == total ? (total == 1 ? "1 message" : "\(total) messages") : "\(included) of \(total) messages"]
++        let pages = self.preview.pageCount
++        if pages > 1 {
++            parts.append("\(pages) images")
++        }
++        if covered > 0 {
++            parts.append(covered == 1 ? "1 spoiler" : "\(covered) spoilers")
++        }
++        let text = parts.joined(separator: " · ")
++        if animated && self.subtitleLabel.text != text && !UIAccessibility.isReduceMotionEnabled {
++            let transition = CATransition()
++            transition.type = .push
++            transition.subtype = .fromTop
++            transition.duration = 0.28
++            transition.timingFunction = CAMediaTimingFunction(name: .easeOut)
++            self.subtitleLabel.layer.add(transition, forKey: "text")
++        }
++        self.subtitleLabel.text = text
++        let enabled = included > 0
++        self.shareButton.isEnabled = enabled
++        self.shareButton.alpha = enabled ? 1.0 : 0.5
++        self.previewContainer.accessibilityLabel = "Image preview: \(text)"
++        self.photosRow.toggle.setOn(self.editor.state.options.showPhotos, animated: animated)
++        self.timesRow.toggle.setOn(self.editor.state.options.showTimes, animated: animated)
++        self.namesRow.toggle.setOn(self.editor.allPeopleHidden, animated: animated)
++        for row in self.personRows {
++            row.toggle.setOn(self.editor.isPersonHidden(row.personId), animated: animated)
++        }
++        let shareTitle = pages > 1 ? "Share \(pages) Images" : "Share Image"
++        if animated && self.shareButton.title(for: .normal) != shareTitle && !UIAccessibility.isReduceMotionEnabled, let titleLayer = self.shareButton.titleLabel?.layer {
++            // The count rolls like a counter.
++            let transition = CATransition()
++            transition.type = .push
++            transition.subtype = .fromTop
++            transition.duration = 0.3
++            transition.timingFunction = CAMediaTimingFunction(name: .easeOut)
++            titleLayer.add(transition, forKey: "title")
++        }
++        self.shareButton.setTitle(shareTitle, for: .normal)
++        self.detailsRow.toggle.setOn(self.editor.state.options.details, animated: animated)
++    }
++
++    private func edited(animated: Bool) {
++        self.editor.changed()
++        self.preview.reload(animated: animated)
++        self.rebuildPeople()
++        self.refresh(animated: true)
++        self.setNeedsLayout()
++        UIView.animate(withDuration: 0.3, delay: 0.0, options: [.beginFromCurrentState, .allowUserInteraction]) {
++            self.layoutIfNeeded()
++        }
++        self.commitHistory()
++    }
++
++    // MARK: Undo
++
++    private func commitHistory() {
++        guard !self.isStroking else {
++            return
++        }
++        let now = self.editor.snapshot
++        guard now != self.committed else {
++            return
++        }
++        if now == self.undoStack.last {
++            // Going straight back to where you were is not a new step: it takes the last one away.
++            self.undoStack.removeLast()
++            self.committed = now
++            self.updateUndo(animated: true)
++            return
++        }
++        self.undoStack.append(self.committed)
++        if self.undoStack.count > 80 {
++            self.undoStack.removeFirst()
++        }
++        self.committed = now
++        self.updateUndo(animated: true)
++    }
++
++    private func updateUndo(animated: Bool) {
++        let visible = !self.undoStack.isEmpty
++        guard visible != self.undoVisible else {
++            return
++        }
++        self.undoVisible = visible
++        self.undoButton.isUserInteractionEnabled = visible
++        let changes = {
++            self.undoButton.alpha = visible ? 1.0 : 0.0
++            self.undoButton.transform = visible ? .identity : CGAffineTransform(scaleX: 0.5, y: 0.5)
++        }
++        if animated {
++            UIView.animate(withDuration: visible ? 0.6 : 0.3, delay: 0.0, usingSpringWithDamping: visible ? 0.62 : 1.0, initialSpringVelocity: 0.0, options: [.beginFromCurrentState, .allowUserInteraction], animations: changes)
++        } else {
++            changes()
++        }
++    }
++
++    @objc private func undoPressed() {
++        guard let previous = self.undoStack.popLast() else {
++            return
++        }
++        self.editor.restore(previous)
++        self.committed = previous
++        self.haptics.select()
++        if let imageView = self.undoButton.imageView, !UIAccessibility.isReduceMotionEnabled {
++            let spin = CABasicAnimation(keyPath: "transform.rotation.z")
++            spin.fromValue = 0.0
++            spin.toValue = -CGFloat.pi * 2.0
++            spin.duration = 0.5
++            spin.timingFunction = CAMediaTimingFunction(controlPoints: 0.3, 0.0, 0.2, 1.0)
++            imageView.layer.add(spin, forKey: "spin")
++        }
++        self.editor.changed()
++        self.preview.reload(animated: true)
++        self.rebuildPeople()
++        self.refresh(animated: true)
++        self.setNeedsLayout()
++        UIView.animate(withDuration: 0.3, delay: 0.0, options: [.beginFromCurrentState, .allowUserInteraction]) {
++            self.layoutIfNeeded()
++        }
++        self.updateUndo(animated: true)
++    }
++
++    /// A soft ring where the finger landed, so every tap answers.
++    private func bloom(at point: CGPoint, color: UIColor) {
++        guard !UIAccessibility.isReduceMotionEnabled else {
++            return
++        }
++        let size: CGFloat = 46.0
++        let ring = UIView(frame: CGRect(x: point.x - size / 2.0, y: point.y - size / 2.0, width: size, height: size))
++        ring.isUserInteractionEnabled = false
++        ring.layer.cornerRadius = size / 2.0
++        ring.layer.borderWidth = 2.0
++        ring.layer.borderColor = color.withAlphaComponent(0.85).cgColor
++        ring.backgroundColor = color.withAlphaComponent(0.16)
++        ring.transform = CGAffineTransform(scaleX: 0.25, y: 0.25)
++        self.previewContainer.addSubview(ring)
++        UIView.animate(withDuration: 0.55, delay: 0.0, options: [.curveEaseOut], animations: {
++            ring.transform = CGAffineTransform(scaleX: 1.5, y: 1.5)
++            ring.alpha = 0.0
++        }, completion: { _ in
++            ring.removeFromSuperview()
++        })
++    }
++
++    // MARK: Gestures on the preview
++
++    /// Covers or uncovers the word under a point. The first word of a stroke decides which.
++    private func apply(at point: CGPoint) -> Bool {
++        guard let hit = self.preview.hit(at: point), let index = hit.characterIndex, let piece = self.editor.piece(messageId: hit.messageId, at: index) else {
++            return false
++        }
++        if piece.ids.allSatisfy({ self.brushTouched.contains($0) }) {
++            return false
++        }
++        if self.brushCovering == nil {
++            self.brushCovering = !piece.covered
++        }
++        guard self.brushCovering != piece.covered else {
++            return false
++        }
++        self.brushTouched.formUnion(piece.ids)
++        self.editor.state.setCovered(piece.ids, self.brushCovering ?? true)
++        self.haptics.tick()
++        return true
++    }
++
++    @objc private func previewTapped(_ gesture: UITapGestureRecognizer) {
++        guard !self.editor.state.peek else {
++            return
++        }
++        self.endEditing(true)
++        self.brushCovering = nil
++        self.brushTouched.removeAll()
++        let point = gesture.location(in: self.preview.view)
++        if let hit = self.preview.hit(at: point), let personId = hit.personId {
++            self.editor.togglePerson(personId)
++            self.bloom(at: point, color: self.chrome.accent)
++            self.haptics.hold()
++            self.edited(animated: true)
++            return
++        }
++        if self.apply(at: point) {
++            self.bloom(at: point, color: self.brushCovering == false ? self.chrome.secondary : self.chrome.accent)
++            self.edited(animated: true)
++        } else if let hit = self.preview.hit(at: point), hit.isOnMedia {
++            self.editor.toggleMediaSpoiler(hit.messageId)
++            self.bloom(at: point, color: self.chrome.accent)
++            self.haptics.tick()
++            self.edited(animated: true)
++        }
++    }
++
++    @objc private func previewHeld(_ gesture: UILongPressGestureRecognizer) {
++        guard !self.editor.state.peek, gesture.state == .began else {
++            return
++        }
++        if let hit = self.preview.hit(at: gesture.location(in: self.preview.view)) {
++            self.editor.state.toggleHidden(hit.messageId)
++            self.bloom(at: gesture.location(in: self.preview.view), color: self.chrome.secondary)
++            self.haptics.hold()
++            self.edited(animated: true)
++        }
++    }
++
++    @objc private func previewBrushed(_ gesture: UIPanGestureRecognizer) {
++        let location = gesture.location(in: self.preview.view)
++        switch gesture.state {
++        case .began:
++            self.isStroking = true
++            self.brushCovering = nil
++            self.brushTouched.removeAll()
++            self.haptics.prepare()
++            let translation = gesture.translation(in: self.preview.view)
++            let start = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
++            self.brushLast = start
++            var changed = self.apply(at: start)
++            changed = self.brush(to: location) || changed
++            if changed {
++                self.edited(animated: false)
++            }
++        case .changed:
++            if self.brush(to: location) {
++                self.edited(animated: false)
++            }
++        default:
++            self.brushLast = nil
++            self.isStroking = false
++            self.commitHistory()
++        }
++    }
++
++    /// Walks the path between samples so a fast stroke never skips a word.
++    private func brush(to point: CGPoint) -> Bool {
++        guard let last = self.brushLast else {
++            return false
++        }
++        var changed = false
++        let distance = hypot(point.x - last.x, point.y - last.y)
++        let steps = max(1, Int(ceil(distance / 4.0)))
++        for step in 1 ... steps {
++            let t = CGFloat(step) / CGFloat(steps)
++            if self.apply(at: CGPoint(x: last.x + (point.x - last.x) * t, y: last.y + (point.y - last.y) * t)) {
++                changed = true
++            }
++        }
++        self.brushLast = point
++        return changed
++    }
++
++    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
++        if gestureRecognizer === self.brushGesture {
++            // Sideways strokes brush; vertical ones scroll the preview.
++            let velocity = self.brushGesture.velocity(in: self.preview.view)
++            return !self.editor.state.peek && abs(velocity.x) > abs(velocity.y) * 0.8
++        }
++        if let drag = self.dragGesture, gestureRecognizer === drag {
++            // Only the header starts a dismiss drag.
++            let location = drag.location(in: self.sheet)
++            let velocity = drag.velocity(in: self.sheet)
++            return location.y < 64.0 && velocity.y > abs(velocity.x)
++        }
++        return super.gestureRecognizerShouldBegin(gestureRecognizer)
++    }
++
++    // MARK: Controls
++
++    @objc private func themePressed(_ item: RedactThemeItem) {
++        guard item.tag != self.themeIndex else {
++            return
++        }
++        self.themeItems[self.themeIndex].setSelected(false, animated: true)
++        self.themeIndex = item.tag
++        item.setSelected(true, animated: true)
++        self.haptics.select()
++        // Cross-dissolve, like Telegram switching chat themes.
++        if !UIAccessibility.isReduceMotionEnabled, let snapshot = self.previewContainer.snapshotView(afterScreenUpdates: false) {
++            snapshot.frame = self.previewContainer.frame
++            self.previewScroll.addSubview(snapshot)
++            UIView.animate(withDuration: 0.3, delay: 0.05, options: [], animations: {
++                snapshot.alpha = 0.0
++            }, completion: { _ in
++                snapshot.removeFromSuperview()
++            })
++        }
++        self.preview.setTheme(index: item.tag)
++        self.themeStrip.scrollRectToVisible(item.frame.insetBy(dx: -(RedactThemeItem.iconSize.width + 12.0), dy: 0.0), animated: true)
++        self.setNeedsLayout()
++    }
++
++    @objc private func compareDown() {
++        self.editor.state.peek = true
++        self.compareButton.setImage(UIImage(systemName: "eye.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17.0, weight: .semibold)), for: .normal)
++        self.compareButton.tintColor = self.chrome.accent
++        self.haptics.soften()
++        self.editor.changed()
++        self.preview.reload(animated: true)
++        self.setNeedsLayout()
++    }
++
++    @objc private func compareUp() {
++        guard self.editor.state.peek else {
++            return
++        }
++        self.editor.state.peek = false
++        self.compareButton.setImage(UIImage(systemName: "eye", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17.0, weight: .semibold)), for: .normal)
++        self.compareButton.tintColor = self.chrome.text
++        self.editor.changed()
++        self.preview.reload(animated: true)
++        self.setNeedsLayout()
++    }
++
++    @objc private func closePressed() {
++        self.endEditing(true)
++        self.close?()
++    }
++
++    // MARK: Share
++
++    /// Glass buttons sink under the finger and spring back, like Telegram's on iOS 26.
++    private static func addPressSpring(to button: UIButton, scale: CGFloat) {
++        button.addAction(UIAction { [weak button] _ in
++            guard let button else {
++                return
++            }
++            UIView.animate(withDuration: 0.14, delay: 0.0, options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]) {
++                button.transform = CGAffineTransform(scaleX: scale, y: scale)
++            }
++        }, for: [.touchDown, .touchDragEnter])
++        button.addAction(UIAction { [weak button] _ in
++            guard let button else {
++                return
++            }
++            UIView.animate(withDuration: 0.55, delay: 0.0, usingSpringWithDamping: 0.48, initialSpringVelocity: 0.0, options: [.beginFromCurrentState, .allowUserInteraction]) {
++                button.transform = .identity
++            }
++        }, for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
++    }
++
++    @objc private func sharePressed() {
++        self.endEditing(true)
++        guard self.shareButton.isEnabled else {
++            return
++        }
++        // The share sheet opens straight away: it only needs to know how many images there will be.
++        UIImpactFeedbackGenerator(style: .light).impactOccurred()
++        self.shareTapped?(self.preview.pageCount)
++    }
++
++    func hideForSending() {
++        self.isUserInteractionEnabled = false
++        UIView.animate(withDuration: 0.24, delay: 0.0, options: [.curveEaseIn, .beginFromCurrentState]) {
++            self.dimView.alpha = 0.0
++            self.sheet.alpha = 0.0
++            self.sheet.transform = CGAffineTransform(translationX: 0.0, y: 36.0).scaledBy(x: 0.94, y: 0.94)
++        }
++    }
++
++    func renderPages(completion: @escaping ([UIImage]) -> Void) {
++        self.preview.renderPages(completion: completion)
++    }
++
++    // MARK: Presentation
++
++    func animateIn() {
++        self.layoutIfNeeded()
++        let height = self.sheet.bounds.height
++        self.sheet.transform = CGAffineTransform(translationX: 0.0, y: height)
++        if !UIAccessibility.isReduceMotionEnabled {
++            // The preview settles in, then the theme cards slide in one after another.
++            self.previewScroll.alpha = 0.0
++            self.previewScroll.transform = CGAffineTransform(scaleX: 0.94, y: 0.94)
++            UIView.animate(withDuration: 0.7, delay: 0.1, usingSpringWithDamping: 0.8, initialSpringVelocity: 0.0, options: [.allowUserInteraction]) {
++                self.previewScroll.alpha = 1.0
++                self.previewScroll.transform = .identity
++            }
++            for (index, item) in self.themeItems.prefix(8).enumerated() {
++                item.alpha = 0.0
++                item.transform = CGAffineTransform(translationX: 36.0, y: 0.0).scaledBy(x: 0.9, y: 0.9)
++                UIView.animate(withDuration: 0.6, delay: 0.22 + Double(index) * 0.04, usingSpringWithDamping: 0.78, initialSpringVelocity: 0.0, options: [.allowUserInteraction]) {
++                    item.alpha = 1.0
++                    item.transform = .identity
++                }
++            }
++        }
++        let rising: [UIView] = [self.settingsScroll, self.bottomPanel]
++        for view in rising {
++            view.alpha = 0.0
++            view.transform = CGAffineTransform(translationX: 0.0, y: 18.0)
++        }
++        UIView.animate(withDuration: 0.3) {
++            self.dimView.alpha = 1.0
++        }
++        UIView.animate(withDuration: 0.55, delay: 0.0, usingSpringWithDamping: 0.88, initialSpringVelocity: 0.0, options: [.allowUserInteraction]) {
++            self.sheet.transform = .identity
++        }
++        for (index, view) in rising.enumerated() {
++            UIView.animate(withDuration: 0.55, delay: 0.16 + Double(index) * 0.05, usingSpringWithDamping: 0.84, initialSpringVelocity: 0.0, options: [.allowUserInteraction]) {
++                view.alpha = 1.0
++                view.transform = .identity
++            }
++        }
++    }
++
++    func animateOut(completion: @escaping () -> Void) {
++        let height = self.sheet.bounds.height
++        UIView.animate(withDuration: 0.25) {
++            self.dimView.alpha = 0.0
++        }
++        UIView.animate(withDuration: 0.3, delay: 0.0, options: [.curveEaseIn, .beginFromCurrentState], animations: {
++            self.sheet.transform = CGAffineTransform(translationX: 0.0, y: height)
++        }, completion: { _ in
++            completion()
++        })
++    }
++
++    /// Drag the sheet down from its header to close, like a native sheet.
++    @objc private func sheetPanned(_ gesture: UIPanGestureRecognizer) {
++        let translation = gesture.translation(in: self)
++        switch gesture.state {
++        case .changed:
++            let y = max(0.0, translation.y)
++            self.sheet.transform = CGAffineTransform(translationX: 0.0, y: y)
++            self.dimView.alpha = 1.0 - min(1.0, y / max(1.0, self.sheet.bounds.height))
++        case .ended, .cancelled:
++            let velocity = gesture.velocity(in: self).y
++            if translation.y > 140.0 || velocity > 900.0 {
++                self.close?()
++            } else {
++                UIView.animate(withDuration: 0.5, delay: 0.0, usingSpringWithDamping: 0.8, initialSpringVelocity: 0.0, options: [.allowUserInteraction]) {
++                    self.sheet.transform = .identity
++                    self.dimView.alpha = 1.0
++                }
++            }
++        default:
++            break
++        }
++    }
++}
+diff --git a/submodules/TelegramUI/Sources/ApplicationContext.swift b/submodules/TelegramUI/Sources/ApplicationContext.swift
+index 17119cc3..1f4ff8e5 100644
+--- a/submodules/TelegramUI/Sources/ApplicationContext.swift
++++ b/submodules/TelegramUI/Sources/ApplicationContext.swift
+@@ -62,6 +62,11 @@ final class UnauthorizedApplicationContext {
+             self?.authorizationCompleted = true
+         }
+         
++        if RedactDemo.isEnabled(apiId: apiId) {
++            self.authorizationCompleted = true
++            let _ = RedactDemo.authorizeLocalAccount(accountManager: sharedContext.accountManager, account: account).start()
++        }
++        
+         self.isReady.set(self.rootController.ready.get())
+         
+         account.shouldBeServiceTaskMaster.set(sharedContext.applicationBindings.applicationInForeground |> map { value -> AccountServiceTaskMasterMode in
+@@ -265,6 +270,10 @@ final class AuthorizedApplicationContext {
+             self.isReady.set(.single(true))
+         }
+         
++        if context.account.peerId == RedactDemo.accountPeerId {
++            let _ = RedactDemo.seed(postbox: context.account.postbox).start()
++        }
++        
+         let accountId = context.account.id
+         self.loggedOutDisposable.set((context.account.loggedOut
+         |> deliverOnMainQueue).start(next: { [weak self] value in
+diff --git a/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift b/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
+index 06090639..a27c97ab 100644
+--- a/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
++++ b/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
+@@ -4779,6 +4779,9 @@ extension ChatControllerImpl {
+             return self
+         }, statuses: ChatPanelInterfaceInteractionStatuses(editingMessage: self.editingMessage.get(), startingBot: self.startingBot.get(), unblockingPeer: self.unblockingPeer.get(), searching: self.searching.get(), loadingMessage: self.loadingMessage.get(), inlineSearch: self.performingInlineSearch.get()))
+         
++        interfaceInteraction.redactSelectedMessages = { [weak self] in
++            self?.openRedactForSelectedMessages()
++        }
+         self.interfaceInteraction = interfaceInteraction
+         
+         if let search = self.focusOnSearchAfterAppearance {
+diff --git a/submodules/TelegramUI/Sources/Chat/ChatControllerRedact.swift b/submodules/TelegramUI/Sources/Chat/ChatControllerRedact.swift
+new file mode 100644
+index 00000000..547b1576
+--- /dev/null
++++ b/submodules/TelegramUI/Sources/Chat/ChatControllerRedact.swift
+@@ -0,0 +1,532 @@
++import Foundation
++import UIKit
++import Display
++import SwiftSignalKit
++import TelegramCore
++import AccountContext
++import TelegramPresentationData
++import TelegramUIPreferences
++import LocalizedPeerData
++import Redact
++import ShareController
++import WallpaperResources
++import UndoUI
++import ImageCompression
++import ShareScreen
++
++/// Lets the share callback reach the screen it belongs to without a retain cycle.
++private final class RedactScreenBox {
++    weak var screen: RedactScreen?
++}
++
++extension ChatControllerImpl {
++    /// Opens Redact for the messages selected in the chat. The image is made on
++    /// the device from message data; nothing is sent until the user shares it.
++    func openRedactForSelectedMessages() {
++        guard let selectedIds = self.presentationInterfaceState.interfaceState.selectionState?.selectedIds, !selectedIds.isEmpty else {
++            return
++        }
++        self.commitPurposefulAction()
++        let _ = (self.context.engine.data.get(EngineDataMap(
++            selectedIds.map(TelegramEngine.EngineData.Item.Messages.Message.init)
++        ))
++        |> map { messages -> [EngineMessage] in
++            return messages.values.compactMap { $0 }
++        }
++        |> deliverOnMainQueue).startStandalone(next: { [weak self] messages in
++            guard let self, !messages.isEmpty else {
++                return
++            }
++            // Telegram selects at most 100 messages; the image keeps the same limit.
++            let sorted = Array(messages.sorted(by: { $0.index < $1.index }).prefix(100))
++            // Telegram's chat themes (the ones in Chat Themes), from cache when possible.
++            let _ = (self.context.engine.themes.getChatThemes(accountManager: self.context.sharedContext.accountManager)
++            |> take(1)
++            |> timeout(1.5, queue: Queue.mainQueue(), alternate: .single([]))
++            |> deliverOnMainQueue).startStandalone(next: { [weak self] chatThemes in
++                self?.presentRedact(sorted: sorted, chatThemes: chatThemes)
++            })
++        })
++    }
++
++    private func presentRedact(sorted: [EngineMessage], chatThemes: [TelegramTheme]) {
++        do {
++            let conversation = self.redactConversation(sorted)
++            let editor = RedactEditor(conversation: conversation)
++            let night = self.presentationData.theme.overallDarkAppearance
++            let themes = self.redactThemes(chatThemes: chatThemes, night: night)
++            let preview = RedactChatPreview(context: self.context, presentationData: self.presentationData, editor: editor, messages: zip(conversation.messages, sorted).map { ($0.0.id, $0.1) }, themes: themes)
++            let box = RedactScreenBox()
++            let screen = RedactScreen(editor: editor, preview: preview, chrome: self.redactChrome(self.presentationData.theme), themes: themes.map { self.redactThemeOption($0) }, share: { [weak self] count in
++                guard let self, let screen = box.screen else {
++                    return
++                }
++                self.shareRedacted(count: count, screen: screen)
++            })
++            box.screen = screen
++            screen.isNightMode = night
++            screen.nightModeChanged = { [weak self, weak screen, weak preview] night in
++                guard let self, let screen, let preview else {
++                    return
++                }
++                let themes = self.redactThemes(chatThemes: chatThemes, night: night)
++                preview.updateThemes(themes)
++                screen.setThemes(themes.map { self.redactThemeOption($0) })
++                self.loadRedactThemeIcons(themes, screen: screen, night: night)
++            }
++            self.chatDisplayNode.dismissInput()
++            self.present(screen, in: .window(.root))
++            self.loadRedactThemeIcons(themes, screen: screen, night: night)
++        }
++    }
++
++    /// The screen wears the user's own Telegram theme: list colours, accent buttons.
++    private func redactChrome(_ theme: PresentationTheme) -> RedactChrome {
++        let list = theme.list
++        return RedactChrome(
++            isDark: theme.overallDarkAppearance,
++            background: list.blocksBackgroundColor,
++            surface: list.itemBlocksBackgroundColor,
++            text: list.itemPrimaryTextColor,
++            secondary: list.itemSecondaryTextColor,
++            accent: list.itemAccentColor,
++            onAccent: list.itemCheckColors.foregroundColor,
++            separator: list.itemBlocksSeparatorColor,
++            dim: UIColor(white: 0.0, alpha: 0.4),
++            switchOn: list.itemSwitchColors.positiveColor,
++            sectionHeader: list.freeTextColor,
++            placeholder: list.itemPlaceholderTextColor
++        )
++    }
++
++    /// The looks offered for the image: this chat as it is (its theme and its wallpaper),
++    /// then Telegram's official themes, the same ones Settings offers.
++    /// The looks offered for the image: this chat as it is, Telegram's built-in themes, then the
++    /// chat themes from Chat Themes (🏠 💎 🌷 🎄 …), each in its day or night version.
++    private func redactThemes(chatThemes: [TelegramTheme], night: Bool) -> [RedactChatTheme] {
++        let strings = self.presentationData.strings
++        var themes: [RedactChatTheme] = [RedactChatTheme(name: "This Chat", emoji: nil, reference: .builtin(self.presentationData.theme.referenceTheme), theme: self.presentationData.theme, wallpaper: self.presentationInterfaceState.chatWallpaper)]
++        let builtins: [PresentationBuiltinThemeReference] = night ? [.night, .nightAccent] : [.dayClassic, .day]
++        for reference in builtins {
++            let theme = makeDefaultPresentationTheme(reference: reference, serviceBackgroundColor: nil)
++            themes.append(RedactChatTheme(name: themeDisplayName(strings: strings, reference: .builtin(reference)), emoji: nil, reference: .builtin(reference), theme: theme, wallpaper: theme.chat.defaultWallpaper))
++        }
++        for chatTheme in chatThemes {
++            guard let emoji = chatTheme.emoticon, let theme = makePresentationTheme(cloudTheme: chatTheme, dark: night) else {
++                continue
++            }
++            themes.append(RedactChatTheme(name: emoji, emoji: emoji, reference: .cloud(PresentationCloudTheme(theme: chatTheme, resolvedWallpaper: nil, creatorAccountId: nil)), theme: theme, wallpaper: theme.chat.defaultWallpaper))
++        }
++        return themes
++    }
++
++    /// Draws each theme's icon exactly as Settings does, then hands it to the screen.
++    private func loadRedactThemeIcons(_ themes: [RedactChatTheme], screen: RedactScreen, night: Bool) {
++        let size = CGSize(width: 82.0, height: 108.0)
++        let arguments = TransformImageArguments(corners: ImageCorners(radius: 15.0), imageSize: size, boundingSize: size, intrinsicInsets: UIEdgeInsets(), emptyColor: .clear)
++        for (index, theme) in themes.enumerated() {
++            let wallpaper: TelegramWallpaper? = index == 0 ? theme.wallpaper : nil
++            // The same tall cards as Chat Themes.
++            let _ = (themeIconImage(account: self.context.account, accountManager: self.context.sharedContext.accountManager, theme: theme.reference, color: nil, wallpaper: wallpaper, nightMode: theme.emoji != nil ? night : nil, emoticon: true)
++            |> take(1)
++            |> deliverOnMainQueue).startStandalone(next: { [weak screen] draw in
++                if let image = draw(arguments)?.generateImage() {
++                    screen?.updateThemeThumbnail(index: index, image: image)
++                }
++            })
++        }
++    }
++
++    private func redactThemeOption(_ chatTheme: RedactChatTheme) -> RedactThemeOption {
++        var image: UIImage?
++        var colors: [UIColor] = []
++        switch chatTheme.wallpaper {
++        case let .color(color):
++            colors = [UIColor(rgb: color)]
++        case let .gradient(gradient):
++            colors = gradient.colors.map { UIColor(rgb: $0) }
++        case let .file(file):
++            colors = file.settings.colors.map { UIColor(rgb: $0) }
++        default:
++            break
++        }
++        if chatTheme.name == "This Chat" {
++            // The thumbnail of this chat is its real wallpaper.
++            let backgroundView = self.chatDisplayNode.backgroundNode.view
++            if backgroundView.bounds.width > 0.0 {
++                image = UIGraphicsImageRenderer(bounds: backgroundView.bounds).image { _ in
++                    backgroundView.drawHierarchy(in: backgroundView.bounds, afterScreenUpdates: false)
++                }
++            }
++        }
++        if colors.isEmpty {
++            colors = [UIColor(rgb: 0xd5e3c4), UIColor(rgb: 0xb3cf9c)]
++        }
++        let message = chatTheme.theme.chat.message
++        return RedactThemeOption(name: chatTheme.name, thumbnail: RedactThemeOption.thumbnail(background: image, backgroundColors: colors, incoming: message.incoming.bubble.withWallpaper.fill.first ?? .white, outgoing: message.outgoing.bubble.withWallpaper.fill.last ?? .white, size: CGSize(width: 82.0, height: 108.0)), emoji: chatTheme.emoji)
++    }
++
++    private func redactConversation(_ messages: [EngineMessage]) -> RedactConversation {
++        let strings = self.presentationData.strings
++        let order = self.presentationData.nameDisplayOrder
++        let accountPeerId = self.context.account.peerId
++        var people: [RedactPerson] = []
++        func person(_ id: String, _ name: String, isSelf: Bool) {
++            if !people.contains(where: { $0.id == id }) {
++                people.append(RedactPerson(id: id, name: name, isSelf: isSelf))
++            }
++        }
++
++        func peerName(_ peer: EnginePeer) -> String {
++            return peer.displayTitle(strings: strings, displayOrder: order)
++        }
++        /// Registers a peer as a person in the conversation and returns its id.
++        func register(_ peer: EnginePeer) -> String {
++            if peer.id == accountPeerId {
++                person("self", "You", isSelf: true)
++                return "self"
++            }
++            let id = "p\(peer.id.toInt64())"
++            person(id, peerName(peer), isSelf: false)
++            return id
++        }
++
++        var result: [RedactMessage] = []
++        for message in messages {
++            // Everyone named in the message's peers is a person whose name may appear in its text.
++            for (_, peer) in message.enginePeers where peer.id != accountPeerId {
++                if case .user = peer {
++                    _ = register(peer)
++                }
++            }
++
++            let authorId: String
++            if !message.flags.contains(.Incoming) || message.author?.id == accountPeerId {
++                authorId = "self"
++                person(authorId, "You", isSelf: true)
++            } else if let author = message.author {
++                authorId = register(author)
++            } else {
++                authorId = "unknown"
++                person(authorId, "Unknown", isSelf: false)
++            }
++
++            var forwardedFromId: String?
++            var otherPersonIds: [String] = []
++            if let forwardInfo = message.forwardInfo {
++                if let source = forwardInfo.source {
++                    otherPersonIds.append(register(EnginePeer(source)))
++                }
++                if let author = forwardInfo.author {
++                    forwardedFromId = register(EnginePeer(author))
++                } else if let signature = forwardInfo.authorSignature {
++                    forwardedFromId = "s:\(signature)"
++                    person(forwardedFromId!, signature, isSelf: false)
++                }
++            }
++
++            var entities: [RedactEntity] = []
++            var reply: RedactMessage.Reply?
++            var buttons: [[String]] = []
++            var isEdited = false
++            var paidStars: Int64?
++            var richText: RichTextMessageAttribute?
++            for attribute in message.attributes {
++                if let attribute = attribute as? TextEntitiesMessageAttribute {
++                    for entity in attribute.entities {
++                        let range = NSRange(location: entity.range.lowerBound, length: entity.range.count)
++                        switch entity.type {
++                        case .Mention:
++                            entities.append(RedactEntity(kind: .mention, range: range))
++                        case .Url, .TextUrl:
++                            entities.append(RedactEntity(kind: .link, range: range))
++                        case .Email:
++                            entities.append(RedactEntity(kind: .email, range: range))
++                        case .PhoneNumber:
++                            entities.append(RedactEntity(kind: .phone, range: range))
++                        case .BankCard:
++                            entities.append(RedactEntity(kind: .card, range: range))
++                        case let .TextMention(peerId):
++                            var id = "p\(peerId.toInt64())"
++                            if let peer = message.enginePeers[peerId] {
++                                id = register(peer)
++                            }
++                            entities.append(RedactEntity(kind: .name, range: range, personId: id))
++                        default:
++                            break
++                        }
++                    }
++                } else if let attribute = attribute as? ReplyMessageAttribute {
++                    if let replied = message.associatedMessages[attribute.messageId] {
++                        let replyAuthor: String
++                        if !replied.flags.contains(.Incoming) || replied.author?.id == accountPeerId {
++                            replyAuthor = "self"
++                            person("self", "You", isSelf: true)
++                        } else if let author = replied.author {
++                            replyAuthor = register(EnginePeer(author))
++                        } else {
++                            replyAuthor = "unknown"
++                        }
++                        let quoted = attribute.quote?.text ?? replied.text
++                        reply = RedactMessage.Reply(authorId: replyAuthor, text: quoted.isEmpty ? (self.redactMediaLabel(EngineMessage(replied)) ?? "Message") : quoted)
++                    }
++                } else if let attribute = attribute as? ReplyMarkupMessageAttribute, attribute.flags.contains(.inline) {
++                    buttons = attribute.rows.map { $0.buttons.map { $0.title } }
++                } else if let source = attribute as? SourceAuthorInfoMessageAttribute {
++                    // Saved messages remember who they came from; that person is in the image too.
++                    if let originalAuthor = source.originalAuthor, let peer = message.enginePeers[originalAuthor] {
++                        otherPersonIds.append(register(peer))
++                    } else if let name = source.originalAuthorName {
++                        otherPersonIds.append("s:\(name)")
++                        person("s:\(name)", name, isSelf: false)
++                    }
++                } else if attribute is EditedMessageAttribute {
++                    isEdited = true
++                } else if let attribute = attribute as? PaidStarsMessageAttribute {
++                    paidStars = attribute.stars.value
++                } else if let attribute = attribute as? RichTextMessageAttribute {
++                    richText = attribute
++                }
++            }
++
++            let id = "\(message.id.namespace):\(message.id.id)"
++            let date = message.timestamp
++
++            // Service messages keep Telegram's own wording, with names then changed like any text.
++            if message.media.contains(where: { $0 is TelegramMediaAction }) {
++                // Telegram draws these itself, with the stand-in names from the peers.
++                result.append(RedactMessage(id: id, authorId: authorId, date: date, text: "", entities: [], mediaLabel: nil, isService: true))
++                continue
++            }
++
++            // A rich-text message keeps its text in the page; plain text is the fallback.
++            var text = message.text
++            if text.isEmpty, let richText {
++                text = richText.instantPage.plainText
++                entities = []
++            }
++
++            result.append(RedactMessage(
++                id: id,
++                authorId: authorId,
++                date: date,
++                text: text,
++                entities: entities,
++                mediaLabel: nil,
++                reply: reply,
++                forwardedFromId: forwardedFromId,
++                buttons: buttons,
++                isEdited: isEdited,
++                paidStars: paidStars,
++                otherPersonIds: otherPersonIds
++            ))
++        }
++
++        var title: String?
++        if let peer = self.presentationInterfaceState.renderedPeer?.peer, !(peer is TelegramUser) {
++            title = EnginePeer(peer).displayTitle(strings: strings, displayOrder: order)
++        }
++        return RedactConversation(title: title, people: people, messages: result)
++    }
++
++    /// Media never enters the image; a short label stands in for it.
++    private func redactMediaLabel(_ message: EngineMessage) -> String? {
++        for media in message.media {
++            if media is TelegramMediaImage {
++                return "Photo"
++            } else if let file = media as? TelegramMediaFile {
++                if file.isVoice {
++                    for attribute in file.attributes {
++                        if case let .Audio(_, duration, _, _, _) = attribute, duration > 0 {
++                            return "Voice message · \(duration / 60):\(String(format: "%02d", duration % 60))"
++                        }
++                    }
++                    return "Voice message"
++                } else if file.isInstantVideo {
++                    return "Video message"
++                } else if file.isSticker {
++                    for attribute in file.attributes {
++                        if case let .Sticker(displayText, _, _) = attribute, !displayText.isEmpty {
++                            return "\(displayText) Sticker"
++                        }
++                    }
++                    return "Sticker"
++                } else if file.isAnimated {
++                    return "GIF"
++                } else if file.isVideo {
++                    return "Video"
++                } else if file.isMusic {
++                    return "Audio"
++                } else {
++                    return "File"
++                }
++            } else if let paid = media as? TelegramMediaPaidContent {
++                return paid.extendedMedia.count > 1 ? "Paid album · ⭐ \(paid.amount)" : "Paid media · ⭐ \(paid.amount)"
++            } else if media is TelegramMediaPoll {
++                return "Poll"
++            } else if media is TelegramMediaMap {
++                return "Location"
++            } else if media is TelegramMediaContact {
++                return "Contact"
++            } else if let dice = media as? TelegramMediaDice {
++                return dice.emoji
++            } else if media is TelegramMediaGame {
++                return "Game"
++            } else if media is TelegramMediaInvoice {
++                return "Invoice"
++            } else if media is TelegramMediaStory {
++                return "Story"
++            } else if media is TelegramMediaGiveaway || media is TelegramMediaGiveawayResults {
++                return "Giveaway"
++            } else if media is TelegramMediaTodo {
++                return "Checklist"
++            }
++        }
++        return nil
++    }
++
++    /// Hands the finished image to Telegram's own share sheet: send to any chat, save, or share outside.
++    /// Opens Telegram's share sheet at once. The images are drawn only after a chat (or Save) is
++    /// picked: then both sheets close straight away and the rest happens out of sight.
++    private func shareRedacted(count: Int, screen: RedactScreen) {
++        final class SheetBox {
++            weak var sheet: ViewController?
++        }
++        let sheetBox = SheetBox()
++        let noun = count == 1 ? "Image" : "\(count) Images"
++        let subject: ShareControllerSubject = .fromExternal(count, { [weak self, weak screen] peerIds, threadIds, _, text, _, _ in
++            Queue.mainQueue().async {
++                sheetBox.sheet?.dismiss()
++                guard let self, let screen else {
++                    return
++                }
++                self.sendRedacted(screen: screen, peerIds: peerIds, threadIds: threadIds, caption: text)
++            }
++            return .single(.done)
++        })
++        let save = ShareControllerAction(title: "Save \(noun)", action: { [weak self, weak screen] in
++            sheetBox.sheet?.dismiss()
++            guard let self, let screen else {
++                return
++            }
++            screen.hideForSending()
++            self.endRedactSelection()
++            screen.renderPages { [weak self, weak screen] images in
++                for image in images {
++                    UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
++                }
++                screen?.finishImmediately()
++                self?.presentRedactToast(content: .mediaSaved(text: images.count == 1 ? "Image saved to Photos" : "\(images.count) images saved to Photos"))
++            }
++        })
++        let shareController = self.context.sharedContext.makeShareScreen(context: self.context, params: ShareControllerParams(
++            subject: subject,
++            preferredAction: .custom(action: save),
++            externalShare: false,
++            updatedPresentationData: self.updatedPresentationData
++        ))
++        sheetBox.sheet = shareController
++        self.present(shareController, in: .window(.root))
++    }
++
++    /// Like after a forward: the chat leaves selection mode once the images are on their way.
++    private func endRedactSelection() {
++        self.updateChatPresentationInterfaceState(animated: true, interactive: true, { $0.updatedInterfaceState({ $0.withoutSelectionState() }) })
++    }
++
++    /// Back to the chat at once; the album is drawn, encoded and sent behind the scenes.
++    private func sendRedacted(screen: RedactScreen, peerIds: [EnginePeer.Id], threadIds: [EnginePeer.Id: Int64], caption: String) {
++        screen.hideForSending()
++        self.endRedactSelection()
++        let account = self.context.account
++        screen.renderPages { [weak self, weak screen] images in
++            screen?.finishImmediately()
++            guard !images.isEmpty else {
++                return
++            }
++            // Every page is encoded at the same time, off the main thread.
++            DispatchQueue.global(qos: .userInitiated).async {
++                var encoded = [Data?](repeating: nil, count: images.count)
++                let lock = NSLock()
++                DispatchQueue.concurrentPerform(iterations: images.count) { index in
++                    let image = images[index]
++                    // Progressive, as Telegram encodes its own photos: Telegram loads a photo's first scans
++                    // before the rest, and a plain (baseline) JPEG shows a grey band until it has all of it.
++                    let tempPath = NSTemporaryDirectory() + "redact-\(Int64.random(in: 0 ... Int64.max)).jpg"
++                    let data = compressImageToJPEG(image, quality: 0.9, tempFilePath: tempPath) ?? image.jpegData(compressionQuality: 0.9)
++                    try? FileManager.default.removeItem(atPath: tempPath)
++                    lock.lock()
++                    encoded[index] = data
++                    lock.unlock()
++                }
++                var medias: [TelegramMediaImage] = []
++                for (index, data) in encoded.enumerated() {
++                    guard let data else {
++                        continue
++                    }
++                    let image = images[index]
++                    medias.append(redactLocalImage(account: account, jpegData: data, pixelWidth: Int32(image.size.width * image.scale), pixelHeight: Int32(image.size.height * image.scale)))
++                }
++                Queue.mainQueue().async {
++                    guard !medias.isEmpty else {
++                        return
++                    }
++                    for peerId in peerIds {
++                        // Pages go out in order, in albums of at most 10 (Telegram's album limit);
++                        // the caption goes on the very first image.
++                        var messages: [EnqueueMessage] = []
++                        var groupingKey: Int64?
++                        for (index, media) in medias.enumerated() {
++                            if index % 10 == 0 {
++                                let remaining = medias.count - index
++                                groupingKey = remaining > 1 ? Int64.random(in: Int64.min ... Int64.max) : nil
++                            }
++                            messages.append(.message(text: index == 0 ? caption : "", attributes: [], inlineStickers: [:], mediaReference: .standalone(media: media), threadId: threadIds[peerId], replyToMessageId: nil, replyToStoryId: nil, localGroupingKey: groupingKey, correlationId: nil, bubbleUpEmojiOrStickersets: []))
++                        }
++                        let _ = enqueueMessages(account: account, peerId: peerId, messages: messages).startStandalone()
++                    }
++                    self?.presentRedactSentToast(peerIds: peerIds, count: medias.count)
++                }
++            }
++        }
++    }
++
++    /// The same note Telegram shows after forwarding: where the image went.
++    private func presentRedactSentToast(peerIds: [EnginePeer.Id], count: Int) {
++        guard !peerIds.isEmpty else {
++            return
++        }
++        let savedMessages = peerIds.count == 1 && peerIds[0] == self.context.account.peerId
++        let noun = count == 1 ? "Image" : "\(count) images"
++        if savedMessages {
++            self.presentRedactToast(content: .forward(savedMessages: true, text: "\(noun) saved to **Saved Messages**."))
++            return
++        }
++        let _ = (self.context.engine.data.get(EngineDataList(peerIds.map(TelegramEngine.EngineData.Item.Peer.Peer.init)))
++        |> deliverOnMainQueue).startStandalone(next: { [weak self] peers in
++            guard let self else {
++                return
++            }
++            let names = peers.compactMap { $0?.compactDisplayTitle }
++            let text: String
++            if names.count == 1 {
++                text = "\(noun) sent to **\(names[0])**."
++            } else {
++                text = "\(noun) sent to \(names.count) chats."
++            }
++            self.presentRedactToast(content: .forward(savedMessages: false, text: text))
++        })
++    }
++
++    private func presentRedactToast(content: UndoOverlayContent) {
++        let savedMessages: Bool
++        if case let .forward(value, _) = content {
++            savedMessages = value
++        } else {
++            savedMessages = false
++        }
++        self.present(UndoOverlayController(presentationData: self.presentationData, content: content, elevatedLayout: false, position: savedMessages ? .top : .bottom, animateInAsReplacement: false, action: { _ in
++            return false
++        }), in: .current)
++    }
++}
+diff --git a/submodules/TelegramUI/Sources/Chat/RedactChatPreview.swift b/submodules/TelegramUI/Sources/Chat/RedactChatPreview.swift
+new file mode 100644
+index 00000000..82eb3194
+--- /dev/null
++++ b/submodules/TelegramUI/Sources/Chat/RedactChatPreview.swift
+@@ -0,0 +1,756 @@
++import Foundation
++import UIKit
++import AsyncDisplayKit
++import Display
++import SwiftSignalKit
++import TelegramCore
++import TelegramPresentationData
++import TelegramUIPreferences
++import AccountContext
++import WallpaperBackgroundNode
++import ChatMessageShareButton
++import ChatMessageDateAndStatusNode
++import ChatMessageInteractiveMediaNode
++import ChatMessageItemCommon
++import InvisibleInkDustNode
++import Redact
++
++/// A look for the image: a Telegram theme and its wallpaper.
++struct RedactChatTheme {
++    let name: String
++    let emoji: String?
++    let reference: PresentationThemeReference
++    let theme: PresentationTheme
++    let wallpaper: TelegramWallpaper
++}
++
++/// Redact's preview, drawn by Telegram's own message renderer (the one Settings uses for
++/// theme previews), so the image is a real Telegram chat: bubbles, replies, buttons,
++/// service messages, media and the invisible-ink spoiler over hidden details.
++final class RedactChatPreview: RedactPreview {
++    let view = UIView()
++    var contentHeight: CGFloat = 0.0
++    var contentHeightChanged: (() -> Void)?
++
++    private let context: AccountContext
++    private let presentationData: PresentationData
++    private let editor: RedactEditor
++    private let originals: [String: EngineMessage]
++    private let order: [String]
++    private let accountPeerId: EnginePeer.Id
++    private var themes: [RedactChatTheme]
++    private var themeIndex = 0
++    private let wallpaperNode: WallpaperBackgroundNode
++    /// One wallpaper per image after the first, each a phone screen in size, as a chat shows it.
++    private var pageWallpapers: [WallpaperBackgroundNode] = []
++    private let messagesNode = ASDisplayNode()
++    private var itemNodes: [(id: String, node: ListViewItemNode)] = []
++    private var headerNode: ListViewItemHeaderNode?
++    private let avatarsNode = ASDisplayNode()
++    /// Spoilers drawn over media Telegram has no spoiler of its own for, such as stickers.
++    private let coversView = UIView()
++    private var avatarNodes: [(messageId: String, personId: String?, node: ListViewItemHeaderNode)] = []
++    /// Dashed lines and "Image 2 of 3" pills where the selection is split. Never part of the image.
++    private let pagesView = UIView()
++    /// Where each image starts and ends, in preview points, top to bottom.
++    private(set) var pages: [ClosedRange<CGFloat>] = []
++    private var version: Int32 = 0
++    private var excludeHidden = false
++    private var lastWidth: CGFloat = 0.0
++    private var availableReactions: AvailableReactions?
++
++    private static let peerColors: [PeerNameColor] = [.red, .orange, .violet, .green, .cyan, .blue, .pink]
++
++    /// - Parameter messages: the selected messages, keyed by the ids the editor uses.
++    init(context: AccountContext, presentationData: PresentationData, editor: RedactEditor, messages: [(id: String, message: EngineMessage)], themes: [RedactChatTheme]) {
++        self.context = context
++        self.presentationData = presentationData
++        self.editor = editor
++        self.originals = Dictionary(messages.map { ($0.id, $0.message) }, uniquingKeysWith: { first, _ in first })
++        self.order = messages.map { $0.id }
++        self.accountPeerId = context.account.peerId
++        self.themes = themes
++        self.wallpaperNode = createWallpaperBackgroundNode(context: context, forChatDisplay: false)
++        self.view.clipsToBounds = true
++        self.view.addSubnode(self.wallpaperNode)
++        // Chat cells are built for Telegram's upside-down list; flip like the theme preview does.
++        self.messagesNode.transform = CATransform3DMakeScale(1.0, -1.0, 1.0)
++        self.view.addSubnode(self.messagesNode)
++        self.avatarsNode.isUserInteractionEnabled = false
++        self.view.addSubnode(self.avatarsNode)
++        self.coversView.isUserInteractionEnabled = false
++        self.view.addSubview(self.coversView)
++        self.pagesView.isUserInteractionEnabled = false
++        self.view.addSubview(self.pagesView)
++        self.applyTheme()
++        // Reactions are drawn from Telegram's reaction list; redraw once it is at hand.
++        let _ = (context.engine.stickers.availableReactions()
++        |> take(1)
++        |> deliverOnMainQueue).startStandalone(next: { [weak self] reactions in
++            guard let self else {
++                return
++            }
++            self.availableReactions = reactions
++            self.reload(animated: false)
++        })
++    }
++
++    private var current: RedactChatTheme {
++        return self.themes[min(self.themeIndex, self.themes.count - 1)]
++    }
++
++    private func applyTheme() {
++        for node in [self.wallpaperNode] + self.pageWallpapers {
++            node.update(wallpaper: self.current.wallpaper, animated: false)
++            node.updateBubbleTheme(bubbleTheme: self.current.theme, bubbleCorners: self.presentationData.chatBubbleCorners)
++        }
++    }
++
++    /// Swaps in the night (or day) versions of the same themes, keeping the selection.
++    func updateThemes(_ themes: [RedactChatTheme]) {
++        guard !themes.isEmpty else {
++            return
++        }
++        self.themes = themes
++        self.applyTheme()
++        self.reload(animated: true)
++    }
++
++    func setTheme(index: Int) {
++        self.themeIndex = index
++        self.applyTheme()
++        self.reload(animated: false)
++    }
++
++    func setPressed(messageId: String?) {
++        for (id, node) in self.itemNodes {
++            node.alpha = self.baseAlpha(id) * (id == messageId ? 0.8 : 1.0)
++        }
++    }
++
++    private func baseAlpha(_ id: String) -> CGFloat {
++        return !self.excludeHidden && self.editor.isHidden(id) ? 0.35 : 1.0
++    }
++
++    // MARK: Messages as drawn
++
++    private func personId(_ peerId: EnginePeer.Id) -> String {
++        return peerId == self.accountPeerId ? "self" : "p\(peerId.toInt64())"
++    }
++
++    /// The same person under the name chosen for them. Their photo goes with their real name:
++    /// a renamed person gets Telegram's coloured initial instead.
++    private func standIn(for peer: EngineRawPeer) -> EngineRawPeer {
++        let id = self.personId(peer.id)
++        guard let label = self.editor.label(forPerson: id) else {
++            return peer
++        }
++        let order = self.editor.order(ofPerson: id) ?? 0
++        let color: PeerColor = .preset(RedactChatPreview.peerColors[order % RedactChatPreview.peerColors.count])
++        // Channels and groups that forwarded or wrote a message are drawn as a plain person too.
++        return TelegramUser(id: peer.id, accessHash: nil, firstName: label, lastName: nil, username: nil, phone: nil, photo: [], botInfo: (peer as? TelegramUser)?.botInfo, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: color, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil)
++    }
++
++    /// A private or secret chat with someone else (not Saved Messages).
++    private static func isOneToOne(_ peerId: EnginePeer.Id, accountPeerId: EnginePeer.Id) -> Bool {
++        return peerId != accountPeerId && (peerId.namespace == Namespaces.Peer.CloudUser || peerId.namespace == Namespaces.Peer.SecretChat)
++    }
++
++    /// The chat a one-to-one conversation is drawn in, so Telegram shows names and photos.
++    private static let groupStandIn = TelegramGroup(id: EnginePeer.Id(namespace: Namespaces.Peer.CloudGroup, id: EnginePeer.Id.Id._internalFromInt64Value(1)), title: "", photo: [], participantCount: 2, role: .member, membership: .Member, flags: [], defaultBannedRights: nil, migrationReference: nil, creationDate: 0, version: 0)
++
++    /// Photos, videos and GIFs: Telegram draws their spoiler itself.
++    private static func hasNativeSpoilerMedia(_ media: [EngineRawMedia]) -> Bool {
++        for item in media {
++            if item is TelegramMediaImage {
++                return true
++            }
++            if let file = item as? TelegramMediaFile, (file.isVideo || file.isAnimated) && !file.isSticker && !file.isInstantVideo {
++                return true
++            }
++        }
++        return false
++    }
++
++    /// Anything visual: the above, plus stickers and round videos, which get a spoiler drawn here.
++    private static func hasVisualMedia(_ media: [EngineRawMedia]) -> Bool {
++        for item in media {
++            if item is TelegramMediaImage {
++                return true
++            }
++            if let file = item as? TelegramMediaFile, file.isVideo || file.isAnimated || file.isSticker || file.isInstantVideo || file.isAnimatedSticker || file.isVideoSticker {
++                return true
++            }
++        }
++        return false
++    }
++
++    /// The message exactly as sent, with Telegram's spoiler laid over the chosen words and media
++    /// and the chosen names on its people. Reactions and signatures are left off.
++    private func prepared(_ original: EngineMessage, id: String?, replyDepth: Int) -> EngineRawMessage {
++        let raw = original._asMessage()
++        var peers = EngineSimpleDictionary<EnginePeer.Id, EngineRawPeer>()
++        for (peerId, peer) in raw.peers {
++            peers[peerId] = self.standIn(for: peer)
++        }
++        var entities: [MessageTextEntity] = []
++        for attribute in raw.attributes {
++            if let attribute = attribute as? TextEntitiesMessageAttribute {
++                entities = attribute.entities
++            }
++        }
++        if let id, let rendered = self.editor.render(messageId: id), rendered.text == raw.text {
++            for range in rendered.spoilers {
++                entities.append(MessageTextEntity(range: range.location ..< range.location + range.length, type: .Spoiler))
++            }
++        }
++        var associated = EngineSimpleDictionary<EngineMessage.Id, EngineRawMessage>()
++        var attributes: [EngineMessage.Attribute] = [TextEntitiesMessageAttribute(entities: entities)]
++        for attribute in raw.attributes {
++            if let reply = attribute as? ReplyMessageAttribute {
++                attributes.append(reply)
++                if replyDepth == 0, let replied = raw.associatedMessages[reply.messageId] {
++                    associated[reply.messageId] = self.prepared(EngineMessage(replied), id: nil, replyDepth: 1)
++                }
++            } else if let reactions = attribute as? ReactionsMessageAttribute, !reactions.isTags {
++                // Reactions and their counts stay; the faces of who reacted do not.
++                attributes.append(ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: reactions.reactions, recentPeers: [], topPeers: []))
++            } else if attribute is ReplyMarkupMessageAttribute || attribute is EditedMessageAttribute || attribute is PaidStarsMessageAttribute || attribute is MediaSpoilerMessageAttribute {
++                attributes.append(attribute)
++            } else if let source = attribute as? SourceAuthorInfoMessageAttribute {
++                var name = source.originalAuthorName
++                if let original = name, let label = self.editor.label(forPerson: "s:\(original)") {
++                    name = label
++                }
++                attributes.append(SourceAuthorInfoMessageAttribute(originalAuthor: source.originalAuthor, originalAuthorName: name, orignalDate: source.orignalDate, originalOutgoing: source.originalOutgoing))
++            }
++        }
++        if let id, self.editor.isMediaSpoiled(id), RedactChatPreview.hasNativeSpoilerMedia(raw.media), !attributes.contains(where: { $0 is MediaSpoilerMessageAttribute }) {
++            attributes.append(MediaSpoilerMessageAttribute())
++        }
++        var forwardInfo = raw.forwardInfo
++        if let info = raw.forwardInfo {
++            var signature = info.authorSignature
++            if let value = signature, let label = self.editor.label(forPerson: "s:\(value)") {
++                signature = label
++            }
++            forwardInfo = EngineMessage.ForwardInfo(author: info.author.flatMap { self.standIn(for: $0) }, source: info.source.flatMap { self.standIn(for: $0) }, sourceMessageId: nil, date: info.date, authorSignature: signature, psaType: nil, flags: [])
++        }
++        // A one-to-one chat is drawn the way a group is, so each message carries its sender's name and
++        // photo (name on the first of a run, photo beside the last), and the image says who wrote what.
++        var messageId = raw.id
++        if RedactChatPreview.isOneToOne(raw.id.peerId, accountPeerId: self.accountPeerId) {
++            let group = RedactChatPreview.groupStandIn
++            messageId = EngineMessage.Id(peerId: group.id, namespace: raw.id.namespace, id: raw.id.id)
++            peers[group.id] = group
++        }
++        return EngineRawMessage(stableId: raw.stableId, stableVersion: UInt32(bitPattern: self.version), id: messageId, globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: raw.threadId, timestamp: raw.timestamp, flags: raw.flags, tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: forwardInfo, author: raw.author.flatMap { self.standIn(for: $0) }, text: raw.text, attributes: attributes, media: raw.media, peers: peers, associatedMessages: associated, associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
++    }
++
++    // MARK: Layout
++
++    func reload(animated: Bool) {
++        let width = self.view.bounds.width
++        guard width > 0.0 else {
++            return
++        }
++        self.lastWidth = width
++        self.version &+= 1
++        let theme = self.current
++        let pd = self.presentationData
++
++        var shown: [(id: String, message: EngineRawMessage)] = []
++        for id in self.order {
++            guard let original = self.originals[id] else {
++                continue
++            }
++            if self.excludeHidden && self.editor.isHidden(id) {
++                continue
++            }
++            shown.append((id, self.prepared(original, id: id, replyDepth: 0)))
++        }
++
++        var snapshot: UIView?
++        if animated && !UIAccessibility.isReduceMotionEnabled {
++            snapshot = self.view.snapshotView(afterScreenUpdates: false)
++        }
++
++        for (_, node) in self.itemNodes {
++            node.removeFromSupernode()
++        }
++        self.itemNodes.removeAll()
++        self.headerNode?.removeFromSupernode()
++        self.headerNode = nil
++        for entry in self.avatarNodes {
++            entry.node.removeFromSupernode()
++        }
++        self.avatarNodes.removeAll()
++
++        // Newest first, as in Telegram's list.
++        let reversed = Array(shown.reversed())
++        let items: [ListViewItem] = reversed.map { entry in
++            return self.context.sharedContext.makeChatMessagePreviewItem(context: self.context, messages: [EngineMessage(entry.message)], theme: theme.theme, strings: pd.strings, wallpaper: theme.wallpaper, fontSize: pd.chatFontSize, chatBubbleCorners: pd.chatBubbleCorners, dateTimeFormat: pd.dateTimeFormat, nameOrder: pd.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: self.wallpaperNode, availableReactions: self.availableReactions, accountPeer: nil, isCentered: false, isPreview: false, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false, activateGiftMessageInput: nil)
++        }
++        let params = ListViewItemLayoutParams(width: width, leftInset: 0.0, rightInset: 0.0, availableHeight: 10000.0)
++        let showsPhotos = self.editor.showsPhotos
++        let showsTimes = self.editor.showsTimes
++        var avatarHeaders: [ListViewItemHeader?] = []
++        var bottomOffset: CGFloat = 10.0
++        for i in 0 ..< items.count {
++            var itemNode: ListViewItemNode?
++            items[i].nodeConfiguredForParams(async: { $0() }, params: params, synchronousLoads: true, neighbors: ListViewItemNeighbors(previous: i == 0 ? nil : items[i - 1].neighborDescriptor, next: i == (items.count - 1) ? nil : items[i + 1].neighborDescriptor), completion: { node, apply in
++                itemNode = node
++                apply().1(ListViewItemApply())
++            })
++            guard let node = itemNode else {
++                continue
++            }
++            node.subnodeTransform = CATransform3DMakeScale(-1.0, 1.0, 1.0)
++            node.isUserInteractionEnabled = false
++            RedactChatPreview.hideChrome(in: node, hideTime: !showsTimes)
++            let avatar = node.headers()?.first(where: { $0.id.space == AnyHashable(1) })
++            avatarHeaders.append(avatar)
++            // With photos off, the bubbles move into the column the avatars would take.
++            let shift: CGFloat = avatar != nil && !showsPhotos ? -(chatMessageAvatarHeaderSize + 4.0) : 0.0
++            node.frame = CGRect(origin: CGPoint(x: shift, y: bottomOffset), size: node.frame.size)
++            bottomOffset += node.frame.height
++            node.alpha = self.baseAlpha(reversed[i].id)
++            self.messagesNode.addSubnode(node)
++            // Media and widgets only load once Telegram's list says they are on screen.
++            node.visibility = .visible(1.0, CGRect(origin: CGPoint(), size: node.frame.size))
++            self.itemNodes.append((reversed[i].id, node))
++        }
++
++        // The date above the conversation, as Telegram shows it.
++        if showsTimes, let first = shown.first {
++            let headerItem = self.context.sharedContext.makeChatMessageDateHeaderItem(context: self.context, timestamp: first.message.timestamp, theme: theme.theme, strings: pd.strings, wallpaper: theme.wallpaper, fontSize: pd.chatFontSize, chatBubbleCorners: pd.chatBubbleCorners, dateTimeFormat: pd.dateTimeFormat, nameOrder: pd.nameDisplayOrder)
++            let headerNode = headerItem.node(synchronousLoad: true)
++            headerNode.subnodeTransform = CATransform3DMakeScale(-1.0, 1.0, 1.0)
++            headerNode.frame = CGRect(origin: CGPoint(x: 0.0, y: bottomOffset), size: CGSize(width: width, height: headerItem.height))
++            headerNode.updateLayout(size: CGSize(width: width, height: headerItem.height), leftInset: 0.0, rightInset: 0.0, transition: .immediate)
++            self.messagesNode.addSubnode(headerNode)
++            self.headerNode = headerNode
++            bottomOffset += headerItem.height + 6.0
++        } else {
++            bottomOffset += 6.0
++        }
++
++        let height = ceil(bottomOffset)
++        let heightChanged = abs(height - self.contentHeight) > 0.5
++        self.contentHeight = height
++
++        // One avatar beside the last bubble of each run by the same person, as in a group chat.
++        if showsPhotos {
++            var index = 0
++            while index < self.itemNodes.count {
++                guard index < avatarHeaders.count, let header = avatarHeaders[index] else {
++                    index += 1
++                    continue
++                }
++                // itemNodes run newest first, so the run's newest bubble is the lowest one on screen.
++                var last = index
++                while last + 1 < avatarHeaders.count, let next = avatarHeaders[last + 1], next.id == header.id {
++                    last += 1
++                }
++                let lowest = self.itemNodes[index].node
++                let avatarNode = header.node(synchronousLoad: true)
++                avatarNode.transform = CATransform3DIdentity
++                avatarNode.isUserInteractionEnabled = false
++                let size = CGSize(width: width, height: chatMessageAvatarHeaderSize)
++                let bubbleBottom = height - lowest.frame.minY
++                avatarNode.frame = CGRect(origin: CGPoint(x: 0.0, y: bubbleBottom - chatMessageAvatarHeaderSize + 1.0), size: size)
++                avatarNode.updateLayout(size: size, leftInset: 0.0, rightInset: 0.0, transition: .immediate)
++                avatarNode.alpha = self.baseAlpha(self.itemNodes[index].id)
++                self.avatarsNode.addSubnode(avatarNode)
++                self.avatarNodes.append((self.itemNodes[index].id, RedactChatPreview.avatarPersonId(header, accountPeerId: self.accountPeerId), avatarNode))
++                index = last + 1
++            }
++        }
++
++        self.layoutNodes(width: width, height: height)
++        self.updateCovers()
++        self.updatePages(width: width, height: height)
++
++        if let snapshot {
++            snapshot.frame = self.view.bounds
++            self.view.addSubview(snapshot)
++            UIView.animate(withDuration: 0.22, animations: {
++                snapshot.alpha = 0.0
++            }, completion: { _ in
++                snapshot.removeFromSuperview()
++            })
++        }
++        if heightChanged {
++            self.contentHeightChanged?()
++        }
++    }
++
++    private func layoutNodes(width: CGFloat, height: CGFloat) {
++        let size = CGSize(width: width, height: max(height, self.view.bounds.height))
++        // Wallpapers are laid out per image in updatePages; until then the first covers everything.
++        // Before the first split only; afterwards each image's wallpaper keeps its size (resizing would redraw it).
++        if self.pages.isEmpty {
++            let screen = self.wallpaperSize(width: width, pageHeight: size.height)
++            if self.wallpaperNode.frame.size != screen {
++                self.wallpaperNode.frame = CGRect(origin: .zero, size: screen)
++                self.wallpaperNode.updateLayout(size: screen, displayMode: .aspectFill, transition: .immediate)
++            }
++        }
++        // The flipped container keeps the conversation's bottom at the bottom of its frame.
++        self.messagesNode.frame = CGRect(x: 0.0, y: 0.0, width: width, height: height)
++        self.avatarsNode.frame = CGRect(x: 0.0, y: 0.0, width: width, height: height)
++        for (_, node) in self.itemNodes {
++            node.updateFrame(node.frame, within: size)
++        }
++    }
++
++    /// The person an avatar stands for, read from its header id (which carries the peer id).
++    private static func avatarPersonId(_ header: ListViewItemHeader, accountPeerId: EnginePeer.Id) -> String? {
++        for child in Mirror(reflecting: header.id.id.base).children where child.label == "peerId" {
++            if let peerId = child.value as? EnginePeer.Id {
++                return peerId == accountPeerId ? "self" : "p\(peerId.toInt64())"
++            }
++        }
++        return nil
++    }
++
++    // MARK: Pages
++
++    var pageCount: Int {
++        return max(1, self.pages.count)
++    }
++
++    /// Splits the conversation between messages so each image stays about as tall as a phone screen,
++    /// readable at full size in any chat. A message taller than that keeps an image to itself.
++    private func updatePages(width: CGFloat, height: CGFloat) {
++        let maxHeight = max(420.0, floor(width * 1.8))
++        var spans: [(top: CGFloat, bottom: CGFloat)] = self.itemNodes.map { entry in
++            (height - entry.node.frame.maxY, height - entry.node.frame.minY)
++        }
++        spans.sort { $0.top < $1.top }
++        var pages: [ClosedRange<CGFloat>] = []
++        var start: CGFloat = 0.0
++        for span in spans where span.bottom - start > maxHeight && span.top > start + 1.0 {
++            pages.append(start ... span.top)
++            start = span.top
++        }
++        pages.append(start ... height)
++        self.pages = pages
++        self.layoutWallpapers(width: width)
++
++        self.pagesView.subviews.forEach { $0.removeFromSuperview() }
++        self.pagesView.layer.sublayers?.forEach { $0.removeFromSuperlayer() }
++        self.pagesView.frame = CGRect(x: 0.0, y: 0.0, width: width, height: height)
++        guard pages.count > 1 else {
++            return
++        }
++        for (index, page) in pages.enumerated().dropFirst() {
++            let y = page.lowerBound
++            let line = CAShapeLayer()
++            let path = UIBezierPath()
++            path.move(to: CGPoint(x: 12.0, y: y))
++            path.addLine(to: CGPoint(x: width - 12.0, y: y))
++            line.path = path.cgPath
++            line.strokeColor = UIColor.white.withAlphaComponent(0.85).cgColor
++            line.lineWidth = 1.5
++            line.lineDashPattern = [5, 4]
++            line.shadowColor = UIColor.black.cgColor
++            line.shadowOpacity = 0.25
++            line.shadowRadius = 1.0
++            line.shadowOffset = .zero
++            self.pagesView.layer.addSublayer(line)
++
++            let label = UILabel()
++            label.text = "Image \(index + 1) of \(pages.count)"
++            label.font = UIFont.systemFont(ofSize: 12.0, weight: .semibold)
++            label.textColor = .white
++            label.textAlignment = .center
++            let size = label.sizeThatFits(CGSize(width: 200.0, height: 20.0))
++            let pill = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
++            pill.frame = CGRect(x: floor((width - size.width - 20.0) / 2.0), y: y - 11.0, width: size.width + 20.0, height: 22.0)
++            pill.layer.cornerRadius = 11.0
++            pill.clipsToBounds = true
++            label.frame = pill.bounds
++            pill.contentView.addSubview(label)
++            self.pagesView.addSubview(pill)
++        }
++    }
++
++    /// A phone screen's worth of wallpaper (never less than the page), so the pattern and gradient
++    /// keep the scale they have in the chat instead of being stretched over a tall image.
++    private func wallpaperSize(width: CGFloat, pageHeight: CGFloat) -> CGSize {
++        return CGSize(width: width, height: max(pageHeight, ceil(width * 2.17)))
++    }
++
++    /// Each image gets its own wallpaper, starting at its top edge; a later page's sits above.
++    private func layoutWallpapers(width: CGFloat) {
++        let needed = max(0, self.pages.count - 1)
++        while self.pageWallpapers.count < needed {
++            let node = createWallpaperBackgroundNode(context: self.context, forChatDisplay: false)
++            node.update(wallpaper: self.current.wallpaper, animated: false)
++            node.updateBubbleTheme(bubbleTheme: self.current.theme, bubbleCorners: self.presentationData.chatBubbleCorners)
++            node.isUserInteractionEnabled = false
++            self.view.insertSubview(node.view, aboveSubview: (self.pageWallpapers.last ?? self.wallpaperNode).view)
++            self.pageWallpapers.append(node)
++        }
++        while self.pageWallpapers.count > needed {
++            self.pageWallpapers.removeLast().removeFromSupernode()
++        }
++        let all = [self.wallpaperNode] + self.pageWallpapers
++        for (index, page) in self.pages.enumerated() where index < all.count {
++            let size = self.wallpaperSize(width: width, pageHeight: page.upperBound - page.lowerBound + 24.0)
++            let sizeChanged = all[index].frame.size != size
++            all[index].frame = CGRect(origin: CGPoint(x: 0.0, y: page.lowerBound - 12.0), size: size)
++            // Same size, same pattern: no redraw, so an export can capture it straight away.
++            if sizeChanged {
++                all[index].updateLayout(size: size, displayMode: .aspectFill, transition: .immediate)
++            }
++        }
++        if self.pages.isEmpty {
++            let size = self.wallpaperSize(width: width, pageHeight: self.contentHeight)
++            self.wallpaperNode.frame = CGRect(origin: .zero, size: size)
++            self.wallpaperNode.updateLayout(size: size, displayMode: .aspectFill, transition: .immediate)
++        }
++    }
++
++    /// Blur and Telegram's media dust over stickers and round videos the user hid.
++    private func updateCovers() {
++        self.coversView.subviews.forEach { $0.removeFromSuperview() }
++        self.coversView.frame = self.view.bounds
++        for (id, node) in self.itemNodes {
++            guard self.editor.isMediaSpoiled(id), let original = self.originals[id] else {
++                continue
++            }
++            let media = original._asMessage().media
++            guard !RedactChatPreview.hasNativeSpoilerMedia(media), RedactChatPreview.hasVisualMedia(media), let frame = self.mediaFrame(in: node) else {
++                continue
++            }
++            let cover = UIVisualEffectView(effect: UIBlurEffect(style: self.current.theme.overallDarkAppearance ? .dark : .light))
++            cover.frame = frame
++            cover.layer.cornerRadius = min(16.0, min(frame.width, frame.height) / 2.0)
++            cover.layer.cornerCurve = .continuous
++            cover.clipsToBounds = true
++            let dust = MediaDustNode(enableAnimations: true)
++            dust.frame = cover.bounds
++            dust.update(size: cover.bounds.size, color: .white, transition: .immediate)
++            cover.contentView.addSubnode(dust)
++            self.coversView.addSubview(cover)
++        }
++    }
++
++    /// Where a message's picture is drawn, in the preview's coordinates: its largest image or animation.
++    private func mediaFrame(in node: ASDisplayNode) -> CGRect? {
++        var best: CGRect?
++        func visit(_ current: ASDisplayNode) {
++            if current.isHidden {
++                return
++            }
++            let name = String(describing: type(of: current))
++            if name.contains("TransformImageNode") || name.contains("AnimationNode") || name.contains("StickerNode") || name.contains("VideoNode") {
++                let rect = current.view.convert(current.bounds, to: self.view)
++                if rect.width >= 24.0 && rect.height >= 24.0 && rect.width * rect.height > (best.map { $0.width * $0.height } ?? 0.0) {
++                    best = rect
++                }
++            }
++            for subnode in current.subnodes ?? [] {
++                visit(subnode)
++            }
++        }
++        visit(node)
++        return best
++    }
++
++    /// Controls beside bubbles (share, go to message) are not content; nor is the time when it is turned off.
++    private static func hideChrome(in node: ASDisplayNode, hideTime: Bool) {
++        if node is ChatMessageShareButton {
++            node.isHidden = true
++            return
++        }
++        if hideTime && node is ChatMessageDateAndStatusNode {
++            node.isHidden = true
++            return
++        }
++        for subnode in node.subnodes ?? [] {
++            self.hideChrome(in: subnode, hideTime: hideTime)
++        }
++    }
++
++    // MARK: Hit testing
++
++    func hit(at point: CGPoint) -> RedactHit? {
++        // A person's photo beside their messages.
++        for entry in self.avatarNodes where entry.node.frame.insetBy(dx: -4.0, dy: -4.0).contains(point) {
++            let local = entry.node.view.convert(point, from: self.view)
++            if local.x <= chatMessageAvatarHeaderInset + chatMessageAvatarHeaderSize + 6.0 {
++                let people = self.editor.personIds(onMessage: entry.messageId)
++                if let personId = entry.personId.flatMap({ people.contains($0) ? $0 : nil }) ?? people.last {
++                    return RedactHit(messageId: entry.messageId, characterIndex: nil, isOnMedia: false, personId: personId)
++                }
++            }
++        }
++        // Newest messages are drawn lowest; search them all and take the bubble actually under the finger.
++        for (id, node) in self.itemNodes {
++            let local = node.view.convert(point, from: self.view)
++            guard node.bounds.contains(local) else {
++                continue
++            }
++            guard let original = self.originals[id] else {
++                return RedactHit(messageId: id, characterIndex: nil, isOnMedia: false)
++            }
++            let text = original.text
++            // The text node under the point that draws this message's own text (not a reply's quote).
++            var best: (node: TextNodeProtocol, offset: Int)?
++            var media = false
++            var namedPerson: String?
++            let people = self.editor.personIds(onMessage: id)
++            func search(_ current: ASDisplayNode) {
++                if best != nil {
++                    return
++                }
++                if current.isHidden {
++                    return
++                }
++                if current is ChatMessageInteractiveMediaNode {
++                    let mediaPoint = current.view.convert(point, from: self.view)
++                    if current.bounds.contains(mediaPoint) {
++                        media = true
++                    }
++                }
++                if namedPerson == nil, let textNode = current as? TextNodeProtocol, let string = textNode.currentText?.string, string != text, textNode.bounds.insetBy(dx: -6.0, dy: -4.0).contains(textNode.view.convert(point, from: self.view)) {
++                    // A name line: the author above the bubble or "Forwarded from" someone.
++                    var bestLength = 0
++                    for personId in people {
++                        if let name = self.editor.displayedName(forPerson: personId), !name.isEmpty, string.contains(name), name.count > bestLength {
++                            namedPerson = personId
++                            bestLength = name.count
++                        }
++                    }
++                }
++                if let textNode = current as? TextNodeProtocol, !text.isEmpty, let string = textNode.currentText?.string {
++                    let textPoint = textNode.view.convert(point, from: self.view)
++                    if textNode.bounds.insetBy(dx: -6.0, dy: -4.0).contains(textPoint) {
++                        let range = (string as NSString).range(of: text)
++                        if range.location != NSNotFound {
++                            best = (textNode, range.location)
++                            return
++                        }
++                    }
++                }
++                for subnode in current.subnodes ?? [] {
++                    search(subnode)
++                }
++            }
++            search(node)
++            if let namedPerson {
++                return RedactHit(messageId: id, characterIndex: nil, isOnMedia: false, personId: namedPerson)
++            }
++            if let (textNode, offset) = best {
++                let textPoint = textNode.view.convert(point, from: self.view)
++                if let (index, _) = textNode.attributesAtPoint(textPoint, orNearest: true) {
++                    let local = index - offset
++                    if local >= 0 && local < (text as NSString).length {
++                        return RedactHit(messageId: id, characterIndex: local, isOnMedia: false)
++                    }
++                }
++            }
++            let visual = RedactChatPreview.hasVisualMedia(original._asMessage().media)
++            if !media, visual, let frame = self.mediaFrame(in: node), frame.insetBy(dx: -8.0, dy: -8.0).contains(point) {
++                media = true
++            }
++            return RedactHit(messageId: id, characterIndex: nil, isOnMedia: media && visual)
++        }
++        return nil
++    }
++
++    // MARK: Export
++
++    func renderPages(completion: @escaping ([UIImage]) -> Void) {
++        let originalFrame = self.view.frame
++        // The preview on screen is already the image when nothing is left out: no rebuild, and
++        // Telegram has long finished drawing it. Only a rebuild needs time to settle.
++        let needsRebuild = self.order.contains(where: { self.editor.isHidden($0) })
++        self.excludeHidden = true
++        if needsRebuild {
++            self.reload(animated: false)
++        }
++        let width = originalFrame.width
++        let fullHeight = self.contentHeight
++        self.view.frame = CGRect(origin: originalFrame.origin, size: CGSize(width: width, height: fullHeight))
++        self.layoutNodes(width: width, height: fullHeight)
++        self.updatePages(width: width, height: fullHeight)
++        let settle: Double = needsRebuild ? 0.6 : 0.05
++        DispatchQueue.main.asyncAfter(deadline: .now() + settle) { [weak self] in
++            guard let self else {
++                completion([])
++                return
++            }
++            let pages = self.pages.isEmpty ? [0.0 ... fullHeight] : self.pages
++            let padding: CGFloat = pages.count > 1 ? 10.0 : 0.0
++            self.pagesView.isHidden = true
++            // iOS snapshots only what lies within the screen; anything below it comes out grey.
++            // Each page is drawn while parked on screen, behind everything, then put back.
++            let host = self.view.superview
++            let hostIndex = host?.subviews.firstIndex(of: self.view) ?? 0
++            let savedFrame = self.view.frame
++            let window = self.view.window
++            if let window {
++                window.insertSubview(self.view, at: 0)
++            }
++            var images: [UIImage] = []
++            for (index, page) in pages.enumerated() {
++                // Only this page's messages, with a little room above and below.
++                let top = page.lowerBound - (index == 0 ? 0.0 : padding)
++                let bottom = page.upperBound + (index == pages.count - 1 ? 0.0 : padding)
++                for (_, node) in self.itemNodes {
++                    let spanTop = fullHeight - node.frame.maxY
++                    node.isHidden = spanTop < page.lowerBound - 0.5 || spanTop >= page.upperBound - 0.5
++                }
++                for entry in self.avatarNodes {
++                    entry.node.isHidden = entry.node.frame.midY < page.lowerBound || entry.node.frame.midY > page.upperBound
++                }
++                self.headerNode?.isHidden = index != 0
++                for cover in self.coversView.subviews {
++                    cover.isHidden = cover.frame.midY < page.lowerBound || cover.frame.midY > page.upperBound
++                }
++                let pageSize = CGSize(width: width, height: bottom - top)
++                // The view becomes exactly this page: page-sized, its bounds scrolled to the page, on screen.
++                self.view.frame = CGRect(x: 0.0, y: 0.0, width: width, height: pageSize.height)
++                self.view.bounds = CGRect(x: 0.0, y: top, width: width, height: pageSize.height)
++                // This page's own wallpaper, at chat scale, covering its padding too.
++                let wallpapers = [self.wallpaperNode] + self.pageWallpapers
++                if index < wallpapers.count {
++                    // Only moved, never resized: a resize makes Telegram redraw the pattern in the
++                    // background, and the capture would get a stretched, blurry copy.
++                    let node = wallpapers[index]
++                    self.view.insertSubview(node.view, belowSubview: self.messagesNode.view)
++                    node.frame = CGRect(origin: CGPoint(x: 0.0, y: top), size: node.frame.size)
++                }
++                let format = UIGraphicsImageRendererFormat()
++                // Keep the long side within what Telegram sends at full quality.
++                format.scale = min(3.0, 2560.0 / max(pageSize.width, pageSize.height))
++                format.opaque = true
++                let image = UIGraphicsImageRenderer(size: pageSize, format: format).image { _ in
++                    self.view.drawHierarchy(in: CGRect(origin: CGPoint(), size: pageSize), afterScreenUpdates: true)
++                }
++                images.append(image)
++            }
++            if let host {
++                host.insertSubview(self.view, at: min(hostIndex, host.subviews.count))
++            }
++            self.view.bounds = CGRect(origin: CGPoint(), size: savedFrame.size)
++            self.view.frame = savedFrame
++            for (_, node) in self.itemNodes {
++                node.isHidden = false
++            }
++            self.avatarNodes.forEach { $0.node.isHidden = false }
++            self.headerNode?.isHidden = false
++            self.coversView.subviews.forEach { $0.isHidden = false }
++            self.pagesView.isHidden = false
++            self.excludeHidden = false
++            if needsRebuild {
++                self.reload(animated: false)
++            }
++            completion(images)
++        }
++    }
++}
